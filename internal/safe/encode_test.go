@@ -168,3 +168,43 @@ func decodeInputs(t *testing.T, method string, data []byte) []interface{} {
 	}
 	return args
 }
+
+func TestDescribeSelfCall(t *testing.T) {
+	prev := common.HexToAddress("0x0000000000000000000000000000000000000001")
+	a := common.HexToAddress("0x1111111111111111111111111111111111111111")
+	b := common.HexToAddress("0x2222222222222222222222222222222222222222")
+
+	add, _ := EncodeAddOwner(a, 2)
+	rm, _ := EncodeRemoveOwner(prev, a, 1)
+	swap, _ := EncodeSwapOwner(prev, a, b)
+	thr, _ := EncodeChangeThreshold(3)
+	for _, c := range []struct {
+		data []byte
+		want string
+	}{
+		{add, "Add owner " + a.Hex() + ", threshold 2"},
+		{rm, "Remove owner " + a.Hex() + ", threshold 1"},
+		{swap, "Replace owner " + a.Hex() + " with " + b.Hex()},
+		{thr, "Change threshold to 3"},
+		{nil, "Empty self-call (rejects this nonce)"},
+	} {
+		got, ok := DescribeSelfCall(c.data)
+		if !ok || got != c.want {
+			t.Errorf("DescribeSelfCall = %q (ok=%v), want %q", got, ok, c.want)
+		}
+	}
+
+	// execTransaction is in the ABI but is not a self-management call; surplus
+	// bytes and unknown selectors are not described either.
+	exec, _ := EncodeExec(NewSafeTx(a, big.NewInt(0), nil, 0), make([]byte, 65))
+	for name, data := range map[string][]byte{
+		"execTransaction": exec,
+		"surplus bytes":   append(append([]byte{}, thr...), 0),
+		"unknown":         {0xde, 0xad, 0xbe, 0xef},
+		"short":           {0x01},
+	} {
+		if got, ok := DescribeSelfCall(data); ok {
+			t.Errorf("%s: described as %q, want unrecognized", name, got)
+		}
+	}
+}

@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -11,8 +12,6 @@ import (
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/widget"
-
-	"github.com/ethereum/go-ethereum/core/types"
 
 	"github.com/pasiphae00/callisto/internal/chain"
 	"github.com/pasiphae00/callisto/internal/config"
@@ -61,19 +60,11 @@ func (r *endpointRow) DoubleTapped(*fyne.PointEvent) {
 	}
 }
 
-/*const rpcHelpText = `Callisto uses a "Flashbots Protect" Ethereum Mainnet RPC by default. Replace or add your own here (http/s or ws/s). To customize Flashbots Protect behaviour, generate a new endpoint at "protect.flashbots.net" (e.g. to set a MEV refund address, configure block builders, etc.).
+const rpcHelpText = `The starred endpoint connects on startup. Double-click an endpoint to edit it. Use Switch chain for the built-in networks; add an endpoint here for any other chain or provider.`
 
-Select "Auto-connect" when adding the endpoint, Callisto will use that RPC automatically on each subsequent restart.`*/
-
-const rpcHelpText = `Callisto uses a dedicated mainnet Ethereum archive node by default. Replace or add your own here (http or websocket). A Flashbots Protect RPC is also provided as a second option.
-
-To customize your own Flashbots Protect RPC (e.g. to set an MEV refund address), generate a new endpoint at "protect.flashbots.net"
-
-If "Auto-connect" is selected when adding an endpoint, Callisto will use that RPC automatically on each subsequent restart. To move between networks, use "Switch chain" — Ethereum and the major L2s come with a default RPC; add one here only for a chain or provider not listed there.`
-
-// settingsPane manages the persisted RPC endpoint list: add, remove, select, and
-// connect. Callisto ships no default endpoint, so this is the first thing a user
-// configures. Connection state is reflected in the shared status bar.
+// settingsPane manages the network (chain picker + the persisted RPC endpoint
+// list) and hosts the fee, security, and update settings. Connection state is
+// reflected in the shared status bar.
 type settingsPane struct {
 	app *App
 
@@ -101,12 +92,10 @@ func (p *settingsPane) build() fyne.CanvasObject {
 	// (move between Ethereum and the built-in L2s) and Manage endpoints (add/customize
 	// the underlying RPC nodes, in a pop-out to keep this pane uncluttered).
 	header := widget.NewLabelWithStyle("Network & RPC", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
-	summary := widget.NewLabel("The network Callisto is connected to. Switch chain to move between Ethereum and L2s (Base, Arbitrum, Optimism, Polygon, and more) — each comes with a default RPC. Manage endpoints to change those or add your own.")
-	summary.Wrapping = fyne.TextWrapWord
 	switchBtn := widget.NewButton("Switch chain…", p.showSwitchChain)
 	switchBtn.Importance = widget.HighImportance
 	manageBtn := widget.NewButton("Manage endpoints…", p.showRPCManager)
-	rpcBox := container.NewVBox(header, summary, p.chainLbl, p.statusLbl, indentToText(container.NewHBox(switchBtn, manageBtn)))
+	rpcBox := container.NewVBox(header, p.chainLbl, p.statusLbl, indentToText(container.NewHBox(switchBtn, manageBtn)))
 
 	content := container.NewVBox(
 		rpcBox,
@@ -115,11 +104,11 @@ func (p *settingsPane) build() fyne.CanvasObject {
 		p.buildUpdatesBox(),
 	)
 
-	// build() runs at startup, before auto-connect finishes, so the initial
-	// refreshStatus above reads "not connected". Keep the network line live by
-	// refreshing on each new head (arrives while connected) — the pane is also
-	// refreshed on show via the nav's onShow hook.
-	p.app.rpc.OnNewHead(func(*types.Header) { fyne.Do(p.refreshStatus) })
+	// Keep the network line live across connects, chain switches, and failover.
+	p.app.onConnChange(func() {
+		p.refreshStatus()
+		p.refreshList()
+	})
 
 	return container.NewVScroll(content)
 }
@@ -198,11 +187,6 @@ func (p *settingsPane) showSwitchChain() {
 	}
 
 	box := container.NewVBox()
-	intro := widget.NewLabel("Pick a network. Callisto connects to its default RPC — change it or add your own under Manage endpoints. Ethereum ships with an archive node plus a Flashbots fallback; each L2 ships one public RPC.")
-	intro.Wrapping = fyne.TextWrapWord
-	box.Add(intro)
-	box.Add(widget.NewSeparator())
-
 	for _, opt := range config.ChainCatalog() {
 		opt := opt
 		info, _ := chain.Lookup(opt.ChainID)
@@ -216,7 +200,7 @@ func (p *settingsPane) showSwitchChain() {
 		if current {
 			title.TextStyle = fyne.TextStyle{Bold: true}
 		}
-		url := monoLabel(opt.ConnectTarget().URL)
+		url := monoLabel(p.chainTarget(opt).URL)
 		labels := container.NewVBox(title, url)
 
 		btn := widget.NewButton("Switch", func() {
@@ -243,7 +227,19 @@ func (p *settingsPane) showSwitchChain() {
 	d.Show()
 }
 
-// switchToChain connects to a catalog chain's default RPC, seeding its endpoint(s) into
+// chainTarget is the endpoint Switch chain dials for a catalog chain: the
+// catalog default, or the user's own version of it when they have edited the
+// endpoint of that name — a switch must never dial (or write back) a URL the user
+// replaced.
+func (p *settingsPane) chainTarget(opt config.ChainOption) rpc.Endpoint {
+	target := opt.ConnectTarget()
+	if mine, ok := p.app.cfg.EndpointByName(target.Name); ok {
+		return mine
+	}
+	return target
+}
+
+// switchToChain connects to a catalog chain's RPC, seeding its endpoint(s) into
 // the config if absent, and makes it the startup auto-connect default so a restart
 // returns to the same chain.
 func (p *settingsPane) switchToChain(opt config.ChainOption) {
@@ -252,30 +248,50 @@ func (p *settingsPane) switchToChain(opt config.ChainOption) {
 			_ = p.app.cfg.UpsertEndpoint(e)
 		}
 	}
-	target := opt.ConnectTarget()
+	target := p.chainTarget(opt)
 	p.statusLbl.SetText("Connecting to " + opt.Label + "…")
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		conn, err := p.app.rpc.Connect(ctx, target)
 		fyne.Do(func() {
+			if errors.Is(err, rpc.ErrSuperseded) {
+				return // a newer connect took over; it reports its own result
+			}
 			if err != nil {
 				dialog.ShowError(fmt.Errorf("could not connect to %s: %w", opt.Label, err), p.app.window)
 				p.refreshStatus()
 				return
 			}
-			target.ChainID = conn.ChainID.Uint64()
-			_ = p.app.cfg.UpsertEndpoint(target)
-			p.app.cfg.ActiveEndpoint = target.Name
-			p.app.cfg.SetAutoConnect(target.Name) // reconnect to this chain on restart
-			if err := p.app.cfg.Save(); err != nil {
-				dialog.ShowError(err, p.app.window)
+			if got := conn.ChainID.Uint64(); got != opt.ChainID {
+				// The endpoint of this name was edited to point somewhere else. Stay
+				// connected (the user chose that URL) but don't make it the default
+				// for a chain it isn't on.
+				dialog.ShowInformation("Different chain",
+					fmt.Sprintf("%q is on chain %d, not %s. Connected, but not set as the startup default.", target.Name, got, opt.Label), p.app.window)
+				return
 			}
-			p.refreshList()
-			p.refreshStatus()
-			p.app.refreshStatusBar()
+			p.adoptConnected(target, conn, true)
 		})
 	}()
+}
+
+// adoptConnected persists the outcome of a successful user-initiated connect: the
+// observed chain ID on the endpoint and, optionally, the startup default. The
+// status bar and panes update through the connection-change hook.
+func (p *settingsPane) adoptConnected(e rpc.Endpoint, conn *rpc.Connection, makeDefault bool) {
+	if cur, ok := p.app.cfg.EndpointByName(e.Name); ok {
+		cur.ChainID = conn.ChainID.Uint64()
+		_ = p.app.cfg.UpsertEndpoint(cur)
+	}
+	if makeDefault {
+		p.app.cfg.SetAutoConnect(e.Name)
+	}
+	if err := p.app.cfg.Save(); err != nil {
+		dialog.ShowError(err, p.app.window)
+	}
+	p.refreshList()
+	p.refreshStatus()
 }
 
 // refreshList / unselectList are nil-safe: the endpoint list only exists while the
@@ -376,22 +392,38 @@ func (p *settingsPane) showEditDialog(idx int) {
 
 // saveEdit applies label/URL changes to an endpoint. Endpoints are keyed by label
 // (Name), so a label change is a rename (remove old + add new), preserving the
-// active selection and default flag.
+// active selection, default flag, and list position.
 func (p *settingsPane) saveEdit(oldName, newLabel, newURL string, wasDefault bool) {
 	newLabel = strings.TrimSpace(newLabel)
-	e := rpc.Endpoint{Name: newLabel, URL: strings.TrimSpace(newURL), AutoConnect: wasDefault}
+	// Start from the stored endpoint so fields the form doesn't show (the bearer-auth
+	// reference, the observed chain ID) survive an edit. A new URL may be a different
+	// chain, so its recorded chain ID is cleared until the next connect.
+	e, _ := p.app.cfg.EndpointByName(oldName)
+	if u := strings.TrimSpace(newURL); u != e.URL {
+		e.URL = u
+		e.ChainID = 0
+	}
+	e.Name = newLabel
+	e.AutoConnect = wasDefault
 	if err := e.Validate(); err != nil {
 		dialog.ShowError(err, p.app.window)
 		return
 	}
 	if newLabel != oldName {
-		wasActive := p.app.cfg.ActiveEndpoint == oldName
-		p.app.cfg.RemoveEndpoint(oldName)
-		if wasActive {
+		if _, taken := p.app.cfg.EndpointByName(newLabel); taken {
+			dialog.ShowError(fmt.Errorf("an endpoint named %q already exists", newLabel), p.app.window)
+			return
+		}
+		// Rename in place (keeps the row where it was in the list).
+		for i := range p.app.cfg.Endpoints {
+			if p.app.cfg.Endpoints[i].Name == oldName {
+				p.app.cfg.Endpoints[i] = e
+			}
+		}
+		if p.app.cfg.ActiveEndpoint == oldName {
 			p.app.cfg.ActiveEndpoint = newLabel
 		}
-	}
-	if err := p.app.cfg.UpsertEndpoint(e); err != nil {
+	} else if err := p.app.cfg.UpsertEndpoint(e); err != nil {
 		dialog.ShowError(err, p.app.window)
 		return
 	}
@@ -413,14 +445,14 @@ func (p *settingsPane) refreshStatus() {
 			name = fmt.Sprintf("unknown chain %d", conn.ChainID)
 		}
 		if p.chainLbl != nil {
-			p.chainLbl.SetText(fmt.Sprintf("Current chain: %s (id %d)", name, conn.ChainID))
+			p.chainLbl.SetText(fmt.Sprintf("%s (chain %d)", name, conn.ChainID))
 		}
-		p.statusLbl.SetText(fmt.Sprintf("Connected to %s — %s (%s)", conn.Endpoint.Name, name, conn.Endpoint.Scheme()))
+		p.statusLbl.SetText(fmt.Sprintf("via %s (%s)", conn.Endpoint.Name, conn.Endpoint.Scheme()))
 	} else {
 		if p.chainLbl != nil {
-			p.chainLbl.SetText("Current chain: not connected")
+			p.chainLbl.SetText("Not connected")
 		}
-		p.statusLbl.SetText("Not connected.")
+		p.statusLbl.SetText("")
 	}
 }
 
@@ -461,7 +493,7 @@ func (p *settingsPane) showAddDialog() {
 }
 
 // connectSelected dials the selected endpoint in the background and, on success,
-// marks it active and persists the (possibly chain-ID-annotated) endpoint.
+// records the chain ID it reported.
 func (p *settingsPane) connectSelected() {
 	if p.selected < 0 || p.selected >= len(p.app.cfg.Endpoints) {
 		return
@@ -475,22 +507,16 @@ func (p *settingsPane) connectSelected() {
 		defer cancel()
 		conn, err := p.app.rpc.Connect(ctx, e)
 		fyne.Do(func() {
-			p.connectBtn.Enable()
+			p.updateButtons()
+			if errors.Is(err, rpc.ErrSuperseded) {
+				return
+			}
 			if err != nil {
 				dialog.ShowError(err, p.app.window)
 				p.refreshStatus()
 				return
 			}
-			// Persist the observed chain ID and mark active.
-			e.ChainID = conn.ChainID.Uint64()
-			_ = p.app.cfg.UpsertEndpoint(e)
-			p.app.cfg.ActiveEndpoint = e.Name
-			if err := p.app.cfg.Save(); err != nil {
-				dialog.ShowError(err, p.app.window)
-			}
-			p.refreshList()
-			p.refreshStatus()
-			p.app.refreshStatusBar()
+			p.adoptConnected(e, conn, false)
 		})
 	}()
 }

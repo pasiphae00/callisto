@@ -150,6 +150,16 @@ func TestConnectCandidatesOrder(t *testing.T) {
 	if cands := c2.ConnectCandidates(); len(cands) != 1 || cands[0].Name != DefaultEndpointName {
 		t.Errorf("single-endpoint candidates = %+v", cands)
 	}
+
+	// An L2 auto-connect endpoint gets no mainnet fallback: a failed Base RPC must
+	// not start the app on Ethereum.
+	c3 := &Config{Endpoints: []rpc.Endpoint{
+		{Name: "Base (PublicNode)", URL: "https://base-rpc.publicnode.com", ChainID: 8453, AutoConnect: true},
+		{Name: DefaultEndpointName, URL: DefaultEndpointURL, ChainID: 1},
+	}}
+	if cands := c3.ConnectCandidates(); len(cands) != 1 || cands[0].ChainID != 8453 {
+		t.Errorf("L2 candidates = %+v, want only the L2 endpoint", cands)
+	}
 }
 
 func TestLoadMissingSeedsDefaultEndpoint(t *testing.T) {

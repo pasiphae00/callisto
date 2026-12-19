@@ -20,6 +20,7 @@ type mockClient struct {
 	chainErr  error
 	closed    bool
 	headNum   uint64
+	headErr   error
 	balances  map[common.Address]*big.Int
 	callRet   []byte
 	callErr   error
@@ -60,6 +61,9 @@ func (m *mockClient) BlockNumber(ctx context.Context) (uint64, error) {
 func (m *mockClient) HeaderByNumber(ctx context.Context, number *big.Int) (*types.Header, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.headErr != nil {
+		return nil, m.headErr
+	}
 	return &types.Header{Number: new(big.Int).SetUint64(m.headNum), Time: 1_700_000_000}, nil
 }
 

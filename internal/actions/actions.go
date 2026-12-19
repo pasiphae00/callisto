@@ -1,17 +1,20 @@
-// Package actions is the curated registry of single-step transaction "actions" that
-// Callisto can prepare from a user intent (e.g. "wrap 10 ETH", "deposit 5 ETH to
-// Lido"). Each action is a known contract/function on supported chains with a
-// deterministic calldata builder and a human-readable review.
+// Package actions is the curated registry of transaction "actions" Callisto can
+// prepare for a Safe (e.g. "wrap 10 ETH", "borrow 1000 USDC from Aave and send it
+// to X"). Each action targets known contracts/functions on supported chains with a
+// deterministic calldata builder and a human-readable review. An action is one
+// call, or a short fixed sequence of calls that the Safe pipeline batches into a
+// single atomic MultiSend.
 //
-// This is the trust boundary for the Claude-assisted preparation pipeline: an intent
-// resolver (Claude, or a manual form) may only *select* an action from this registry
-// and supply parameters — it never emits raw calldata. Callisto builds and decodes the
-// call here, so only pre-vetted contracts and functions are ever executable, and a
-// wrong selection yields a review the user can reject rather than a silent bad call.
-// It doubles as the "address book" DESIGN.md calls for.
+// This is the trust boundary for advanced preparation: a front end may only
+// *select* an action from this registry and supply parameters — it never emits raw
+// calldata. Callisto builds and decodes the calls here, so only pre-vetted
+// contracts and functions are ever executable, and a wrong selection yields a
+// review the user can reject rather than a silent bad call. It doubles as the
+// "address book" DESIGN.md calls for.
 package actions
 
 import (
+	"context"
 	"fmt"
 	"math/big"
 	"strings"
@@ -20,6 +23,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/pasiphae00/callisto/internal/assets"
+	"github.com/pasiphae00/callisto/internal/rpc"
 	"github.com/pasiphae00/callisto/internal/tx"
 )
 
@@ -32,6 +36,14 @@ const (
 	FieldAmount18 FieldKind = iota
 	// FieldUint256 is a plain integer (no decimals), e.g. a withdrawal request id.
 	FieldUint256
+	// FieldToken is an ERC-20 contract address. The front end reads its symbol and
+	// decimals on-chain and supplies them as a Token.
+	FieldToken
+	// FieldTokenAmount is an amount of the token named by Field.Of (the Key of a
+	// FieldToken field), entered in human units and parsed with that token's decimals.
+	FieldTokenAmount
+	// FieldAddress is an account address (the front end may resolve ENS).
+	FieldAddress
 )
 
 // Field describes one action input.
@@ -40,6 +52,29 @@ type Field struct {
 	Label string
 	Kind  FieldKind
 	Hint  string
+	// Of names the FieldToken field a FieldTokenAmount is denominated in.
+	Of string
+}
+
+// Token is an ERC-20 chosen as an action input, with the metadata needed to parse
+// and display its amounts. Symbol and Decimals come from the chain, not the user.
+type Token struct {
+	Address  common.Address
+	Symbol   string
+	Decimals uint8
+}
+
+// label is the token's display name: its symbol, or the address if it has none.
+func (t Token) label() string {
+	if t.Symbol != "" {
+		return t.Symbol
+	}
+	return t.Address.Hex()
+}
+
+// format renders a base-unit amount of the token in human units with its symbol.
+func (t Token) format(v *big.Int) string {
+	return assets.FormatUnits(v, t.Decimals) + " " + t.label()
 }
 
 // Inputs carries parsed field values plus the acting account (owner/recipient for
@@ -47,7 +82,25 @@ type Field struct {
 type Inputs struct {
 	Amounts map[string]*big.Int
 	Uints   map[string]*big.Int
+	Tokens  map[string]Token
+	Addrs   map[string]common.Address
 	Account common.Address
+}
+
+func (in Inputs) token(key string) (Token, error) {
+	t, ok := in.Tokens[key]
+	if !ok || t.Address == (common.Address{}) {
+		return Token{}, fmt.Errorf("enter a token address")
+	}
+	return t, nil
+}
+
+func (in Inputs) addr(key string) (common.Address, error) {
+	a, ok := in.Addrs[key]
+	if !ok || a == (common.Address{}) {
+		return common.Address{}, fmt.Errorf("enter a valid address")
+	}
+	return a, nil
 }
 
 func (in Inputs) amount(key string) (*big.Int, error) {
@@ -78,13 +131,37 @@ type Approval struct {
 	Token   common.Address
 	Spender common.Address
 	Amount  *big.Int
+	// Symbol and Decimals describe Token so a review can show Amount in human
+	// units. Optional: with no Symbol the amount is shown in base units.
+	Symbol   string
+	Decimals uint8
 }
 
-// Prepared is an action's output: the concrete call plus a human-readable review.
+// AmountText renders the approved amount for a review: human units with the
+// symbol when the token's metadata is known, otherwise explicit base units.
+func (a Approval) AmountText() string {
+	if a.Symbol == "" {
+		return a.Amount.String() + " base units"
+	}
+	return assets.FormatUnits(a.Amount, a.Decimals) + " " + a.Symbol
+}
+
+// Step is one further call in a multi-step action, with its own decoded review.
+type Step struct {
+	Call   tx.Call
+	Review []ReviewRow
+}
+
+// Prepared is an action's output: the concrete call(s) plus a human-readable review.
 type Prepared struct {
 	Call    tx.Call
 	Summary string // one line, e.g. "Wrap 10 ETH -> WETH"
 	Review  []ReviewRow
+	// Then holds the calls that follow Call, in order, for a multi-step action. The
+	// pipeline executes Call and Then atomically in one MultiSend: all or nothing.
+	// Amounts are fixed at preparation — a later step cannot consume an earlier
+	// step's *output*, only a quantity known up front.
+	Then []Step
 	// Approvals the action needs before its call will succeed (handled by the pipeline).
 	Approvals []Approval
 	// Note, when set, is a caveat shown prominently in the review (e.g. that a
@@ -92,7 +169,16 @@ type Prepared struct {
 	Note string
 }
 
-// Action is one curated, single-step action.
+// Calls returns every call the action makes, in execution order.
+func (p Prepared) Calls() []tx.Call {
+	out := []tx.Call{p.Call}
+	for _, s := range p.Then {
+		out = append(out, s.Call)
+	}
+	return out
+}
+
+// Action is one curated action: a single call, or a fixed sequence of them.
 type Action struct {
 	ID          string
 	Name        string
@@ -101,6 +187,19 @@ type Action struct {
 	// contracts maps chainID -> target contract address (also gates availability).
 	contracts map[uint64]common.Address
 	build     func(a Action, chainID uint64, in Inputs) (Prepared, error)
+	// precheck, when set, reads live chain state before the review is shown: it
+	// returns an error for a request that cannot succeed (so the user is told why,
+	// in words, instead of meeting a bare revert) and extra context rows for the
+	// review. It is advisory — the review's simulation remains the real check.
+	precheck func(ctx context.Context, client rpc.Client, a Action, chainID uint64, in Inputs) ([]ReviewRow, error)
+}
+
+// Precheck runs the action's live pre-flight, if it has one.
+func (a Action) Precheck(ctx context.Context, client rpc.Client, chainID uint64, in Inputs) ([]ReviewRow, error) {
+	if a.precheck == nil {
+		return nil, nil
+	}
+	return a.precheck(ctx, client, a, chainID, in)
 }
 
 // AvailableOn reports whether the action has a configured contract on chainID.
@@ -172,11 +271,13 @@ var (
 // eth18 formats an 18-decimal base-unit amount for display.
 func eth18(v *big.Int) string { return assets.FormatUnits(v, 18) }
 
+// registry lists every action, in display order. Protocol files (aave.go) append
+// theirs from init.
 var registry = []Action{
 	{
 		ID:          "weth.wrap",
 		Name:        "Wrap ETH (ETH -> WETH)",
-		Description: "Deposit ETH into the WETH contract, receiving WETH 1:1.",
+		Description: "ETH in, WETH out, 1:1.",
 		Fields:      []Field{amountField("Amount (ETH)", "ETH to wrap")},
 		contracts:   map[uint64]common.Address{1: wethMainnet},
 		build: func(a Action, chainID uint64, in Inputs) (Prepared, error) {
@@ -204,7 +305,7 @@ var registry = []Action{
 	{
 		ID:          "weth.unwrap",
 		Name:        "Unwrap WETH (WETH -> ETH)",
-		Description: "Withdraw ETH from the WETH contract, burning WETH 1:1.",
+		Description: "WETH in, ETH out, 1:1.",
 		Fields:      []Field{amountField("Amount (WETH)", "WETH to unwrap")},
 		contracts:   map[uint64]common.Address{1: wethMainnet},
 		build: func(a Action, chainID uint64, in Inputs) (Prepared, error) {
@@ -232,7 +333,7 @@ var registry = []Action{
 	{
 		ID:          "lido.deposit",
 		Name:        "Deposit ETH to Lido (ETH -> stETH)",
-		Description: "Submit ETH to Lido, receiving stETH 1:1 (a liquid staking token).",
+		Description: "Stake ETH with Lido for stETH, 1:1.",
 		Fields:      []Field{amountField("Amount (ETH)", "ETH to deposit")},
 		contracts:   map[uint64]common.Address{1: stethMainnet},
 		build: func(a Action, chainID uint64, in Inputs) (Prepared, error) {
@@ -261,7 +362,7 @@ var registry = []Action{
 	{
 		ID:          "lido.withdraw",
 		Name:        "Withdraw ETH from Lido (stETH -> ETH)",
-		Description: "Request a Lido withdrawal of stETH. This creates a withdrawal request (an NFT) that is claimed for ETH later, once processed.",
+		Description: "Queue stETH for withdrawal; claim the ETH later.",
 		Fields:      []Field{amountField("Amount (stETH)", "stETH to withdraw")},
 		contracts:   map[uint64]common.Address{1: lidoUnstMainnet},
 		build: func(a Action, chainID uint64, in Inputs) (Prepared, error) {
@@ -277,7 +378,7 @@ var registry = []Action{
 			return Prepared{
 				Call:      tx.Call{To: to, Value: big.NewInt(0), Data: data},
 				Summary:   fmt.Sprintf("Request Lido withdrawal of %s stETH", eth18(amt)),
-				Approvals: []Approval{{Token: stethMainnet, Spender: to, Amount: amt}},
+				Approvals: []Approval{{Token: stethMainnet, Spender: to, Amount: amt, Symbol: "stETH", Decimals: 18}},
 				Note:      "Creates a withdrawal request; claim the ETH later once processed.",
 				Review: []ReviewRow{
 					{"Action", "Request Lido withdrawal (stETH -> ETH)"},
@@ -292,7 +393,7 @@ var registry = []Action{
 	{
 		ID:          "lido.claim",
 		Name:        "Claim Lido withdrawal (get ETH)",
-		Description: "Claim the ETH from a finalized Lido withdrawal request (its NFT token id). Requesting a withdrawal creates the request; this claims it once processed.",
+		Description: "Claim ETH from a finalized withdrawal request.",
 		Fields:      []Field{{Key: "request_id", Label: "Request ID (NFT token id)", Kind: FieldUint256, Hint: "e.g. 12345"}},
 		contracts:   map[uint64]common.Address{1: lidoUnstMainnet},
 		build: func(a Action, chainID uint64, in Inputs) (Prepared, error) {
@@ -321,7 +422,7 @@ var registry = []Action{
 	{
 		ID:          "wsteth.wrap",
 		Name:        "Wrap stETH (stETH -> wstETH)",
-		Description: "Wrap stETH into wstETH (a non-rebasing wrapped version).",
+		Description: "stETH in, non-rebasing wstETH out.",
 		Fields:      []Field{amountField("Amount (stETH)", "stETH to wrap")},
 		contracts:   map[uint64]common.Address{1: wstethMainnet},
 		build: func(a Action, chainID uint64, in Inputs) (Prepared, error) {
@@ -337,7 +438,7 @@ var registry = []Action{
 			return Prepared{
 				Call:      tx.Call{To: to, Value: big.NewInt(0), Data: data},
 				Summary:   fmt.Sprintf("Wrap %s stETH -> wstETH", eth18(amt)),
-				Approvals: []Approval{{Token: stethMainnet, Spender: to, Amount: amt}},
+				Approvals: []Approval{{Token: stethMainnet, Spender: to, Amount: amt, Symbol: "stETH", Decimals: 18}},
 				Review: []ReviewRow{
 					{"Action", "Wrap stETH to wstETH"},
 					{"Contract", "wstETH · " + to.Hex()},
@@ -350,7 +451,7 @@ var registry = []Action{
 	{
 		ID:          "wsteth.unwrap",
 		Name:        "Unwrap wstETH (wstETH -> stETH)",
-		Description: "Unwrap wstETH back into stETH.",
+		Description: "wstETH in, stETH out.",
 		Fields:      []Field{amountField("Amount (wstETH)", "wstETH to unwrap")},
 		contracts:   map[uint64]common.Address{1: wstethMainnet},
 		build: func(a Action, chainID uint64, in Inputs) (Prepared, error) {

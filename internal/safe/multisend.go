@@ -53,3 +53,44 @@ func BuildMultiSend(calls []MultiSendCall, nonce uint64) (SafeTx, error) {
 	tx.Operation = DelegateCall
 	return tx, nil
 }
+
+// DecodeMultiSend unpacks a SafeTx built by BuildMultiSend back into its calls, so
+// a review can show what a batch does rather than an opaque MultiSend blob. ok is
+// false unless tx is exactly a DelegateCall to MultiSendCallOnly whose payload
+// parses completely into plain Calls — anything else (another target, a
+// delegatecall entry, trailing or truncated bytes) is not described as a batch.
+func DecodeMultiSend(tx SafeTx) (calls []MultiSendCall, ok bool) {
+	if tx.To != multiSendCallOnly || tx.Operation != DelegateCall || len(tx.Data) < 4 {
+		return nil, false
+	}
+	m, err := multiSendABI.MethodById(tx.Data[:4])
+	if err != nil {
+		return nil, false
+	}
+	args, err := m.Inputs.Unpack(tx.Data[4:])
+	if err != nil || len(args) != 1 {
+		return nil, false
+	}
+	packed, isBytes := args[0].([]byte)
+	if !isBytes {
+		return nil, false
+	}
+	const header = 1 + 20 + 32 + 32
+	for len(packed) > 0 {
+		if len(packed) < header || packed[0] != 0 {
+			return nil, false
+		}
+		n := new(big.Int).SetBytes(packed[53:header])
+		if !n.IsUint64() || n.Uint64() > uint64(len(packed)-header) {
+			return nil, false
+		}
+		end := header + int(n.Uint64())
+		calls = append(calls, MultiSendCall{
+			To:    common.BytesToAddress(packed[1:21]),
+			Value: new(big.Int).SetBytes(packed[21:53]),
+			Data:  append([]byte(nil), packed[header:end]...),
+		})
+		packed = packed[end:]
+	}
+	return calls, len(calls) > 0
+}

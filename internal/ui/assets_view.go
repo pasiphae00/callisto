@@ -38,7 +38,8 @@ type assetsView struct {
 	loading  bool
 	selected int
 	hideBtn  *widget.Button
-	lastAddr common.Address // account the current items belong to (for switch detection)
+	lastAddr common.Address  // account the current items belong to (for switch detection)
+	lastConn *rpc.Connection // connection they were loaded over (chain-switch detection)
 
 	// headVisible gates head-driven reloads so a hidden view doesn't hit the RPC every
 	// block (nil = always reload). lastHeadReload throttles them to headReloadInterval.
@@ -90,6 +91,17 @@ func (v *assetsView) build(header, hint string) fyne.CanvasObject {
 	// view and throttled so we don't reload every block on every pane.
 	v.app.rpc.OnNewHead(func(*types.Header) {
 		fyne.Do(v.onHead)
+	})
+	// A new connection (chain switch, reconnect) invalidates what's shown: reload
+	// now if visible, otherwise just drop the old chain's rows — showing the view
+	// reloads it.
+	v.app.onConnChange(func() {
+		if v.headVisible == nil || v.headVisible() {
+			v.reload()
+		} else {
+			v.lastConn = nil
+			v.setEmpty("")
+		}
 	})
 
 	var topObjs []fyne.CanvasObject
@@ -158,10 +170,11 @@ func (v *assetsView) reload() {
 		return
 	}
 
-	// On an account switch, clear the previous wallet's balances immediately so the
-	// new account shows "Loading…" rather than lingering on stale numbers.
-	if addr != v.lastAddr {
+	// On an account or connection switch, clear the previous balances immediately so
+	// the view shows "Loading…" rather than lingering on another chain's numbers.
+	if addr != v.lastAddr || conn != v.lastConn {
 		v.lastAddr = addr
+		v.lastConn = conn
 		v.items = nil
 		v.selected = -1
 		if v.list != nil {
@@ -195,9 +208,9 @@ func (v *assetsView) reload() {
 
 		fyne.Do(func() {
 			v.loading = false
-			// If the account changed while this load ran, discard it and load the
-			// now-current account.
-			if addr != v.lastAddr {
+			// If the account or connection changed while this load ran, discard it
+			// and load the now-current one.
+			if cur, _ := v.app.rpc.Active(); addr != v.lastAddr || cur != conn {
 				v.reload()
 				return
 			}

@@ -61,6 +61,11 @@ Do these in order on `main` (replace `X.Y.Z` throughout). Steps 1–5 are one co
       `TestEmbeddedReleaseKeyConfigured` guards that a real signing key is embedded), and
       `go run golang.org/x/vuln/cmd/govulncheck@latest ./...` reports no reachable
       vulnerabilities.
+- [ ] 7a. `make third-party` succeeds (it fails on a dependency with no license file),
+      and a packaged artifact contains `LICENSE`, `NOTICE`, `DISCLAIMER.md` and
+      `THIRD-PARTY-LICENSES.txt` (`Callisto.app/Contents/Resources/`, or
+      `usr/share/doc/callisto/` on Linux). A new copyleft or unlicensed dependency needs
+      a look before release; update `NOTICE` if bundled third-party files changed.
 
 **Tag & push:**
 - [ ] 8. `git tag -a vX.Y.Z -m "Callisto vX.Y.Z — <one-line summary>"`

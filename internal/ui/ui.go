@@ -9,10 +9,13 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"image/color"
+	"math/big"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -56,6 +59,14 @@ type App struct {
 	// currentNav is the name of the nav pane currently shown; used to gate
 	// head-driven balance refreshes so only the visible pane hits the RPC.
 	currentNav string
+
+	// connHooks run on the UI thread whenever the active connection is replaced or
+	// dropped (chain switch, reconnect, failover), so panes can drop state that
+	// belonged to the old chain. lastConn tells a real change from a reachability
+	// blip on the same connection. closing stops UI work during shutdown.
+	connHooks []func()
+	lastConn  *rpc.Connection
+	closing   atomic.Bool
 
 	// assetsReloaders are pane reload callbacks (Assets, Send) invoked together so
 	// refreshing balances on one pane refreshes the other too.
@@ -128,12 +139,42 @@ func (a *App) closeWalletConnect() {
 // it is safe to call in tests; call Run to actually launch the GUI.
 func New(cfg *config.Config, st *store.Store) *App {
 	a := &App{cfg: cfg, store: st, rpc: rpc.NewManager()}
+	a.rpc.OnChange(a.connChanged)
 	a.disc = newTokenDiscovery(a)
 	if st != nil {
 		a.history = history.New(st)
 		a.safeProposals = safe.NewProposalRepo(st.DB())
 	}
 	return a
+}
+
+// onConnChange registers a pane callback run (on the UI thread) each time the
+// active connection is replaced or dropped. Register during pane construction.
+func (a *App) onConnChange(fn func()) {
+	a.connHooks = append(a.connHooks, fn)
+}
+
+// connChanged is the rpc.Manager change listener: it keeps the config's active
+// endpoint and the status bar in step with the live connection, and tells the
+// panes when the connection itself (not just its reachability) changed.
+func (a *App) connChanged() {
+	if a.closing.Load() {
+		return
+	}
+	fyne.Do(func() {
+		conn, ok := a.rpc.Active()
+		if ok {
+			a.cfg.ActiveEndpoint = conn.Endpoint.Name
+		}
+		a.refreshStatusBar()
+		if conn == a.lastConn {
+			return
+		}
+		a.lastConn = conn
+		for _, fn := range a.connHooks {
+			fn()
+		}
+	})
 }
 
 // registerAssetsReloader lets a pane (Assets, Send) be reloaded when balances are
@@ -182,44 +223,31 @@ func (a *App) openURL(raw string) {
 	}
 }
 
-// autoConnectOnStart connects the endpoint marked as the startup default, if any,
-// and updates the status bar. Failures are silent (the user can connect manually).
+// autoConnectOnStart tries the startup endpoints in order. Failures are silent
+// (the status bar shows the result; the user can connect manually).
 func (a *App) autoConnectOnStart() {
-	candidates := a.cfg.ConnectCandidates()
-	for _, e := range candidates {
+	for _, e := range a.cfg.ConnectCandidates() {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		_, err := a.rpc.Connect(ctx, e)
 		cancel()
-		if err == nil {
-			a.cfg.ActiveEndpoint = e.Name
-			fyne.Do(a.refreshStatusBar)
-			return
+		if err == nil || errors.Is(err, rpc.ErrSuperseded) {
+			return // connected, or the user already picked something else
 		}
 	}
-	// Every candidate failed; leave disconnected and let the status bar reflect it.
-	fyne.Do(a.refreshStatusBar)
 }
 
-// failoverToFallback is invoked when the active connection is lost mid-session. It
-// connects to the Flashbots fallback (unless that's already active) so the app stays
-// usable, and refreshes the status bar. It does not auto-return to the primary — a
-// manual reconnect in Settings does that.
-func (a *App) failoverToFallback() {
-	// The Flashbots fallback is Ethereum mainnet, so it's only a sane failover when the
-	// lost connection was also on Ethereum. On an L2 (Polygon, Base, …) failing over to
-	// Flashbots would silently switch chains — so there, just report the loss.
-	if cur, ok := a.cfg.EndpointByName(a.cfg.ActiveEndpoint); ok && cur.ChainID != 0 && cur.ChainID != 1 {
-		fyne.Do(func() {
-			a.refreshStatusBar()
-			if a.window != nil {
-				dialog.ShowInformation("Connection lost",
-					"The RPC for "+cur.Name+" became unreachable. Reconnect it, or switch chain, in Settings.", a.window)
-			}
-		})
+// failoverToFallback is invoked when the active connection stops responding. On
+// Ethereum mainnet it reconnects to the Flashbots fallback so the app stays
+// usable; it does not auto-return to the primary. On any other chain it does
+// nothing — Flashbots is mainnet, so failing over would silently switch chains.
+// There the status bar shows the endpoint as unreachable and the manager keeps
+// polling, so it recovers on its own.
+func (a *App) failoverToFallback(lost *rpc.Connection) {
+	if lost == nil || lost.ChainID == nil || lost.ChainID.Uint64() != 1 {
 		return
 	}
 	fb, ok := a.cfg.FallbackEndpoint()
-	if !ok || a.cfg.ActiveEndpoint == fb.Name {
+	if !ok || lost.Endpoint.Name == fb.Name {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -227,14 +255,26 @@ func (a *App) failoverToFallback() {
 	if _, err := a.rpc.Connect(ctx, fb); err != nil {
 		return
 	}
-	a.cfg.ActiveEndpoint = fb.Name
 	fyne.Do(func() {
-		a.refreshStatusBar()
 		if a.window != nil {
 			dialog.ShowInformation("Connection failed over",
-				"The primary RPC became unreachable; Callisto reconnected to "+fb.Name+".", a.window)
+				lost.Endpoint.Name+" became unreachable; reconnected to "+fb.Name+".", a.window)
 		}
 	})
+}
+
+// connForChain returns the active connection if it is on chainID. A transaction is
+// prepared (nonce, fees, chain ID) against one chain; if the network was switched
+// while its review was open it must be re-prepared, not signed and sent elsewhere.
+func (a *App) connForChain(chainID *big.Int) (*rpc.Connection, error) {
+	conn, ok := a.rpc.Active()
+	if !ok {
+		return nil, errors.New("connection lost; reconnect and try again")
+	}
+	if chainID == nil || conn.ChainID.Cmp(chainID) != 0 {
+		return nil, fmt.Errorf("the network changed since this was prepared (now %s) — prepare it again", conn.ChainInfo.Name)
+	}
+	return conn, nil
 }
 
 // currentResolver returns an ENS resolver bound to the active connection, or nil
@@ -318,6 +358,7 @@ func (a *App) Run() {
 	// Ensure the live connection (and its head-watching goroutine) is torn down,
 	// and any unlocked signer's key material is wiped, when the window closes.
 	defer a.rpc.Disconnect()
+	defer a.closing.Store(true) // before Disconnect: no UI work once the loop has ended
 	defer a.clearSigner()
 	defer a.closeWalletConnect()
 	a.window.ShowAndRun()
@@ -340,12 +381,13 @@ func (a *App) buildRoot() fyne.CanvasObject {
 	settings := newSettingsPane(a)
 	assetsP := newAssetsPane(a)
 	sendP := newSendPane(a)
+	safeP := newSafePane(a)
 	items := []navItem{
 		{name: "Wallets", content: newWalletsPane(a).build()},
 		{name: "Assets", content: assetsP.build(), onShow: assetsP.onShow},
 		{name: "Approvals", content: approvals.build(), onShow: approvals.onShow},
 		{name: "Send", content: sendP.build(), onShow: sendP.onShow},
-		{name: "Safe", content: newSafePane(a).build()},
+		{name: "Safe", content: safeP.build(), onShow: safeP.onShow},
 		{name: "WalletConnect", content: newWalletConnectPane(a).build()},
 		{name: "History", content: newHistoryPane(a).build()},
 		{name: "Settings", content: settings.build(), onShow: settings.refreshStatus},
@@ -408,14 +450,6 @@ const headReloadInterval = 30 * time.Second
 // navShown reports whether the named nav pane is the one currently displayed.
 func (a *App) navShown(name string) bool { return a.currentNav == name }
 
-// placeholder is a temporary pane body used until a phase provides the real one.
-func (a *App) placeholder(title, subtitle string) fyne.CanvasObject {
-	head := widget.NewLabelWithStyle(title, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
-	body := widget.NewLabel(subtitle)
-	body.Wrapping = fyne.TextWrapWord
-	return container.NewVBox(head, body)
-}
-
 // Status-indicator colors. The connection dot is the at-a-glance health signal:
 //
 //	green  — connected to a live endpoint
@@ -447,6 +481,10 @@ func (a *App) refreshStatusBar() {
 		dotColor = theme.ColorNameSuccess
 		rpcLabel = conn.Endpoint.Name
 		rpcSuffix = " · " + conn.ChainInfo.Name
+		if !a.rpc.Reachable() {
+			dotColor = theme.ColorNameWarning
+			rpcSuffix += " (unreachable — retrying)"
+		}
 	} else if e, ok := a.cfg.ActiveEndpointConfig(); ok {
 		dotColor = theme.ColorNameWarning
 		rpcLabel = e.Name

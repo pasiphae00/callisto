@@ -48,19 +48,40 @@ Safe pane → Build tab
 ```
 
 Actions today (mainnet): `weth.wrap`/`unwrap`, `lido.deposit`, `wsteth.wrap`/`unwrap`,
-`lido.withdraw` (request), `lido.claim`. Each declaring its approval need lets the
-pipeline batch `approve` + action into one atomic MultiSend, so owners never approve
-separately.
+`lido.withdraw` (request), `lido.claim`, `aave3.borrow`, `aave3.borrow_send`. Each
+declaring its approval need lets the pipeline batch `approve` + action into one atomic
+MultiSend, so owners never approve separately.
+
+## Multi-step actions (shipped: fixed sequences)
+
+An action may return follow-up calls (`Prepared.Then`). The pipeline packs
+`approvals + Call + Then` — whenever that is more than one call — into a single
+`MultiSendCallOnly` SafeTx: one proposal, one execution, all-or-nothing.
+
+- **`aave3.borrow_send`** — `Pool.borrow(asset, amount, 2 /*variable*/, 0, safe)` then
+  `asset.transfer(recipient, amount)`. The Safe needs existing Aave collateral.
+- **Fixed amounts only.** A later step uses a quantity known at preparation, never an
+  earlier step's *output*. Borrow-then-send fits (borrow X, send X); "swap, then deposit
+  whatever came out" does not — that is the piping problem below.
+- **Pre-flight** (`Action.precheck`): live reads that reject a request that can't succeed
+  and add context rows to the review. Advisory; the simulation is the real check.
+- **Decode on the way back in** — `safe.DecodeMultiSend` + `actions.Describe` +
+  `safe.DescribeSelfCall` render any stored/imported proposal from its calldata
+  (`internal/ui/safe_decode.go`). Strict: exact selector, arguments consume all bytes,
+  Aave `borrow` only on the vetted Pool; otherwise "unrecognized call".
+
+Adding a sequence = a registry entry whose `build` returns `Then` steps, plus `Describe`
+cases for any new function so co-owners see it decoded. Adding a chain to Aave = adding
+its Pool to `aaveV3Pool` after the two-way provider check in the integration test.
 
 ## Next
 
-- **More ecosystem actions** (Uniswap V3 trade, Aave v3 supply/borrow/repay/withdraw) as
-  curated registry entries — same Build→proposal path.
-- **Simulation** (its own phase): `eth_call` at the pending block for revert/return
-  decoding, plus `debug_traceCall` prestate diff (the Ganymede archive supports it) for a
-  before/after balance view — surfaced behind a **Simulate** button before signing. Falls
-  back to explicit balance `eth_call`s where tracing is unavailable.
-- **Multi-step (Safe-only)** — see the DeFiSaver note below; a later, separate effort.
+- **More Aave v3** (supply, repay, withdraw; L2 Pools) and other venues (Uniswap V3
+  trade) as registry entries — same Build→proposal path.
+- **More fixed sequences** (e.g. supply + borrow, repay + withdraw).
+- **Asset diffs for MultiSend** in the simulation (P3b, `docs/transaction-simulation.md`)
+  — today a batch gets the revert check, not the per-asset preview.
+- **Output piping** — see the DeFiSaver note below; a later, separate effort.
 
 ## The DeFiSaver / multi-step problem
 
@@ -81,9 +102,10 @@ we already use for approve+action); **B. hand-encode DeFiSaver recipes in Go** (
 piping, honors the mandate, intricate + must be verified against the JS SDK's output);
 **C. alternatives** (Enso, Furucombo — similarly JS-first, no clear Go win).
 
-**Recommendation:** MultiSend (A) covers fixed sequences now; evaluate B for true piping
-later, and record a documented DESIGN.md deviation if hand-encoding proves the better fit
-than the mandated SDK (a MUST worth re-examining given the Go/JS mismatch).
+**Status:** MultiSend (A) is what shipped for fixed sequences (recorded in DESIGN.md).
+Evaluate B for true piping later, and record a further DESIGN.md deviation if
+hand-encoding proves the better fit than the mandated SDK (a MUST worth re-examining
+given the Go/JS mismatch).
 
 ## Approvals (done)
 

@@ -51,3 +51,19 @@ func logoFor(chainID uint64, token common.Address) string {
 	}
 	return ""
 }
+
+// TokenHint is a well-known token offered as a quick pick in token inputs. It is
+// only a shortcut for typing the address: metadata is still read on-chain.
+type TokenHint struct {
+	Symbol  string
+	Address common.Address
+}
+
+// Hints returns the built-in well-known tokens for a chain (may be empty).
+func Hints(chainID uint64) []TokenHint {
+	out := make([]TokenHint, 0, len(curated[chainID]))
+	for _, t := range curated[chainID] {
+		out = append(out, TokenHint{Symbol: t.Symbol, Address: common.HexToAddress(t.Address)})
+	}
+	return out
+}

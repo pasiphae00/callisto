@@ -51,7 +51,7 @@ func (p *historyPane) build() fyne.CanvasObject {
 
 	refreshBtn := widget.NewButton("Refresh", func() { p.reload() })
 	header := widget.NewLabelWithStyle("History", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
-	hint := widget.NewLabel("Transactions Callisto has prepared. Select a row for full details and a block-explorer link.")
+	hint := widget.NewLabel("Select a row for details.")
 	hint.Wrapping = fyne.TextWrapWord
 
 	// Register for post-send refreshes.

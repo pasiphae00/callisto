@@ -82,7 +82,7 @@ func defaultConfig() *Config {
 // ChainOption is a built-in chain offered in the Settings "Switch chain" picker,
 // bundled with the default RPC endpoint(s) Callisto ships for it. Ethereum is the
 // first-class chain with two endpoints (the Ganymede archive + a Flashbots fallback);
-// each L2 ships one public dRPC WebSocket. Users can still change or add their own via
+// each L2 ships one public HTTPS endpoint. Users can still change or add their own via
 // Manage endpoints. Non-EVM chains (e.g. Starknet) are intentionally excluded —
 // Callisto's go-ethereum signing/tx stack can't drive them.
 type ChainOption struct {
@@ -111,7 +111,7 @@ func (o ChainOption) ConnectTarget() rpc.Endpoint {
 }
 
 // ChainCatalog returns the built-in chains offered in "Switch chain", in display
-// order. Ethereum leads (its two endpoints); the L2s follow with one dRPC WebSocket
+// order. Ethereum leads (its two endpoints); the L2s follow with one public endpoint
 // each. Non-EVM chains are omitted deliberately (see ChainOption).
 func ChainCatalog() []ChainOption {
 	return []ChainOption{
@@ -131,7 +131,7 @@ func ChainCatalog() []ChainOption {
 
 // Config is the full persisted settings document.
 type Config struct {
-	// Endpoints is the user-curated RPC list; Callisto ships no default.
+	// Endpoints is the user-curated RPC list (seeded with defaults on first run).
 	Endpoints []rpc.Endpoint `json:"endpoints"`
 	// ActiveEndpoint is the Name of the currently selected endpoint ("" = none).
 	ActiveEndpoint string `json:"active_endpoint"`
@@ -345,18 +345,24 @@ func (c *Config) AutoConnectEndpoint() (rpc.Endpoint, bool) {
 
 // ConnectCandidates returns the endpoints to try at startup, in order: the
 // auto-connect endpoint first, then the named fallback (Flashbots) if present and
-// distinct. Used so a failed primary (e.g. Ganymede down) falls over cleanly.
+// distinct. The fallback is Ethereum mainnet, so it is only offered when the
+// auto-connect endpoint is too (or its chain isn't known yet) — a failed L2
+// endpoint must not silently start the app on a different chain.
 func (c *Config) ConnectCandidates() []rpc.Endpoint {
-	var out []rpc.Endpoint
-	seen := map[string]bool{}
-	add := func(e rpc.Endpoint, ok bool) {
-		if ok && !seen[e.Name] {
-			seen[e.Name] = true
-			out = append(out, e)
+	auto, ok := c.AutoConnectEndpoint()
+	if !ok {
+		if fb, has := c.FallbackEndpoint(); has {
+			return []rpc.Endpoint{fb}
 		}
+		return nil
 	}
-	add(c.AutoConnectEndpoint())
-	add(c.EndpointByName(FallbackEndpointName))
+	out := []rpc.Endpoint{auto}
+	if auto.ChainID > 1 {
+		return out
+	}
+	if fb, has := c.FallbackEndpoint(); has && fb.Name != auto.Name {
+		out = append(out, fb)
+	}
 	return out
 }
 

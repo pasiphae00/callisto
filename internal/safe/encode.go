@@ -81,3 +81,36 @@ func PackSignatures(sigs map[common.Address][]byte) ([]byte, error) {
 	}
 	return out, nil
 }
+
+// DescribeSelfCall decodes the calldata of a Safe transaction that targets the
+// Safe itself (owner/threshold management, or the empty call used to reject a
+// nonce) into one line. ok is false for anything else — including a recognized
+// selector with malformed or surplus arguments — so the caller shows it as an
+// unrecognized self-call rather than trusting a label.
+func DescribeSelfCall(data []byte) (line string, ok bool) {
+	if len(data) == 0 {
+		return "Empty self-call (rejects this nonce)", true
+	}
+	if len(data) < 4 {
+		return "", false
+	}
+	m, err := safeABI.MethodById(data[:4])
+	if err != nil || len(data) != 4+32*len(m.Inputs) {
+		return "", false
+	}
+	args, err := m.Inputs.Unpack(data[4:])
+	if err != nil {
+		return "", false
+	}
+	switch m.Name {
+	case "addOwnerWithThreshold":
+		return fmt.Sprintf("Add owner %s, threshold %s", args[0].(common.Address).Hex(), args[1].(*big.Int)), true
+	case "removeOwner":
+		return fmt.Sprintf("Remove owner %s, threshold %s", args[1].(common.Address).Hex(), args[2].(*big.Int)), true
+	case "swapOwner":
+		return fmt.Sprintf("Replace owner %s with %s", args[1].(common.Address).Hex(), args[2].(common.Address).Hex()), true
+	case "changeThreshold":
+		return fmt.Sprintf("Change threshold to %s", args[0].(*big.Int)), true
+	}
+	return "", false
+}

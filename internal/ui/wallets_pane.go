@@ -144,7 +144,7 @@ func (p *walletsPane) build() fyne.CanvasObject {
 	p.removeBtn = widget.NewButton("Remove", p.removeSelected)
 
 	header := widget.NewLabelWithStyle("Wallets", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
-	help := widget.NewLabel("Add hardware wallets and hot wallets here. Import hot wallets via keystore, mneomic, or private key.\n\nHot wallets are encrypted with a passphrase and only decrypted in memory when Unlocked.\n\nDouble-click a wallet to make it active. Manage auto-lock in Settings. Exercise caution with hot wallets.")
+	help := widget.NewLabel("Double-click a wallet to make it active.")
 	help.Wrapping = fyne.TextWrapWord
 	buttons := container.NewHBox(addBtn, p.unlockBtn, p.lockBtn, p.manageBtn, p.removeBtn)
 

@@ -40,6 +40,7 @@ type sendPane struct {
 
 	items          []assets.Asset
 	lastHeadReload time.Time // throttles head-driven reloads (see onHead)
+	loadGen        int       // bumped per reload; a stale load's result is dropped
 }
 
 func newSendPane(a *App) *sendPane {
@@ -90,6 +91,16 @@ func (p *sendPane) build() fyne.CanvasObject {
 	p.app.rpc.OnNewHead(func(*types.Header) {
 		fyne.Do(p.onHead)
 	})
+	// A new connection may be a different chain: never leave the old chain's assets
+	// selectable. Reload now if shown; otherwise clear (onShow reloads).
+	p.app.onConnChange(func() {
+		if p.app.navShown("Send") {
+			p.setUnavailable("")
+			p.reload()
+		} else {
+			p.setUnavailable("")
+		}
+	})
 
 	amountRow := container.NewBorder(nil, nil, nil, p.maxBtn, p.amount)
 	form := widget.NewForm(
@@ -128,7 +139,11 @@ func (p *sendPane) reload() {
 		return
 	}
 
-	p.status.SetText("Loading assets…")
+	if len(p.items) == 0 {
+		p.status.SetText("Loading assets…")
+	}
+	p.loadGen++
+	gen := p.loadGen
 	client := conn.Client
 	chainID := conn.ChainID.Uint64()
 	tokens := p.app.knownTokens(chainID, addr)
@@ -141,6 +156,11 @@ func (p *sendPane) reload() {
 		defer cancel()
 		got, loadErr := p.app.assetService(chainID, client).Load(ctx, addr, tokens)
 		fyne.Do(func() {
+			// Drop a result that a newer reload (wallet/chain switch) has overtaken —
+			// applying it would offer another chain's or account's assets.
+			if cur, _ := p.app.rpc.Active(); gen != p.loadGen || cur != conn {
+				return
+			}
 			if loadErr != nil {
 				p.setUnavailable("Could not load assets: " + loadErr.Error())
 				return
@@ -150,12 +170,28 @@ func (p *sendPane) reload() {
 			// always sendable).
 			got = p.app.displayAssets(chainID, addr, got)
 			got, _ = visibleAssets(got)
+			// The option text embeds the balance, so a balance change would
+			// otherwise silently drop the user's selection mid-form: carry it
+			// across by asset identity.
+			selKey := ""
+			if cur, ok := p.selectedAsset(); ok {
+				selKey = assetKey(cur)
+			}
 			p.items = got
 			opts := make([]string, len(got))
+			sel := -1
 			for i, a := range got {
 				opts[i] = fmt.Sprintf("%s (%s)", a.Symbol, assets.FormatDisplay(a.Balance, a.Decimals, assets.DisplayDecimals))
+				if selKey != "" && assetKey(a) == selKey {
+					sel = i
+				}
 			}
 			p.assetSelect.Options = opts
+			if sel >= 0 {
+				p.assetSelect.SetSelectedIndex(sel)
+			} else {
+				p.assetSelect.ClearSelected()
+			}
 			p.assetSelect.Refresh()
 			status := fmt.Sprintf("Ready · %s · %s", desc.Label, conn.ChainInfo.Name)
 			// You can prepare a transfer while locked, but signing needs the wallet
@@ -387,14 +423,12 @@ func (p *sendPane) showReview(prep tx.Prepared, info chain.Info) {
 		}, p.app.window)
 	d.Resize(fyne.NewSize(640, 520))
 	// Only allow confirming when a matching unlocked signer is available.
+	// Fyne can't disable a dialog's confirm button, so relabel it; signAndSend
+	// re-checks and reports if no matching signer is unlocked.
 	if !signReady {
 		d.SetConfirmText("Unlock to sign")
 	}
 	d.Show()
-	if !signReady {
-		// Fyne has no per-dialog disable of the confirm button, so guard in the
-		// handler: if not ready, signAndSend re-checks and shows an error.
-	}
 }
 
 // signAvailability reports whether the active signer can sign for `from`.
@@ -419,9 +453,9 @@ func (p *sendPane) signAndSend(prep tx.Prepared, info chain.Info) {
 		return
 	}
 	signerObj, _, _ := p.app.currentSigner()
-	conn, ok := p.app.rpc.Active()
-	if !ok {
-		dialog.ShowError(fmt.Errorf("connection lost; reconnect and try again"), p.app.window)
+	conn, err := p.app.connForChain(prep.ChainID)
+	if err != nil {
+		dialog.ShowError(err, p.app.window)
 		return
 	}
 	client := conn.Client

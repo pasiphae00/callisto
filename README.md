@@ -20,66 +20,54 @@
 · · ·
 
 <p align="left">
-  <a href="https://github.com/pasiphae00/callisto/releases"><strong>Download here</strong></a> 
+  <a href="https://github.com/pasiphae00/callisto/releases"><strong>Download here</strong></a>
 </p>
 
 ---
 
-Callisto is a multi-wallet management system for the Ethereum ecosystem, implemented 100% in Go. It runs entirely on your machine, talks to an Ethereum node you choose, and keeps signing keys under your control — no telemetry, no accounts, no outbound connections except the RPC and services you use.
+Callisto is a multi-wallet manager for the Ethereum ecosystem, written in Go. It runs entirely on your machine, talks to a node you choose, and keeps signing keys under your control — no telemetry, no accounts.
 
-It manages hot wallets, Trezor and Ledger hardware wallets, and Safe multi-signature wallets from one interface, and can act as a [WalletConnect](https://walletconnect.network/) backend for any web3 app — letting you switch between wallet types as a self-custody signer across the ecosystem.
+It manages hot wallets, Trezor and Ledger hardware wallets, and Safe multisigs from one interface, and acts as a [WalletConnect](https://walletconnect.network/) wallet for any web3 app.
 
 _Screenshots [here](./FEATURES.md)._
 
-> **Status: pre-1.0 (`v0.16.0`).** Distributed as a native, self-updating desktop app (see [Download](https://github.com/pasiphae00/callisto/releases)). The features below are in place and usable; multi-step Safe recipes are still planned — see [Roadmap](#roadmap).
+> **Status: pre-1.0 (`v0.17.0`).** A native, self-updating desktop app. Unaudited, no warranty — read the [disclaimer](DISCLAIMER.md). What's still planned is under [Roadmap](#roadmap).
 
 ## Features
 
-- **Bring your own node — or switch chains in one click.** 
-  - **Switch chain** between Ethereum and the major L2s (Base, Arbitrum One, Optimism, Polygon, zkSync Era, BNB Smart Chain, Robinhood Chain), each bundled with a default public RPC. Out of the box Callisto connects to a maintainer-run Ethereum **archive** node (so approval history and live subscriptions work immediately) and **falls over to [Flashbots Protect](https://protectrpc.flashbots.net/about)** if it's unreachable. Configure your own endpoints (`https://` or `wss://`, optional bearer auth) under Manage endpoints — WebSocket gets live block updates, HTTP is polled. Public L2 endpoints are rate-limited, so balances load via a single **Multicall3** call and only the visible pane refreshes.
-- **Multiple wallets, multiple signers.**
-  - *Hot wallets* — import a BIP-39 seed **once**, pick the account(s) to add, and set an encryption passphrase; the seed is stored only as a scrypt+AES-GCM keystore and unlocked thereafter with just the passphrase. Keys live in memory only while unlocked and are wiped on lock. Full key management: change passphrase, reveal a private key, export an encrypted backup, derive more accounts, import a raw key / MetaMask JSON / watch-only address, idle auto-lock, and Touch ID unlock on macOS.
-  - *Hardware wallets* — Ledger and Trezor over direct USB via a common signing interface; keys never leave the device. **No Trezor Suite or Bridge required** — Callisto talks to the Trezor directly over libusb (Bridge is kept only as a fallback). Trezor hidden wallets (passphrase-protected, incl. on-device entry) are supported.
-- **Chain-aware.** 
-  - Native asset and block explorer adapt to the connected chain (Ethereum, Base, Arbitrum, Optimism, Polygon, zkSync Era, BNB Smart Chain, Robinhood Chain, Gnosis, Sepolia, Holesky, …) with a safe fallback for unknown chains.
-- **Balances.** 
-  - Held ETH and ERC-20 tokens are **discovered automatically** from on-chain transfer history (with name/symbol/decimals, incl. legacy `bytes32` tokens) and refresh automatically — no manual refresh — batched into a single Multicall3 read to stay light on public endpoints. Hide spam tokens (persisted), or add a token by address.
-- **ENS everywhere.** 
-  - Addresses display as their primary ENS name where set (forward-verified); recipient fields accept names or addresses with live resolution. All addresses are EIP-55 checksum-validated on entry.
-- **Transfers, broadcast & track.** 
-  - Send ETH or ERC-20 with a detailed pre-signature summary (decoded calldata, nonce, EIP-1559 fees, max total fee). Pick a default fee priority — **Standard / Fast / Rapid**, derived from what recent blocks actually paid. After broadcast, Callisto tracks block inclusion and execution status live.
-- **Simulation before signing.**
-  - Every pre-sign review simulates the transaction against current chain state through your own RPC — no third-party simulation service. A transaction that would **revert** is flagged automatically with its decoded reason, before you spend gas on it; an optional **Simulate…** step previews the **asset changes** it would make (`-1 ETH`, `+0.998 stETH`, unlimited approvals called out). Covers Send, WalletConnect requests from dApps, and Safe proposals — including Safes below their signing threshold, which are simulated without any signatures at all.
-- **Approvals management.** 
-  - See every outstanding token approval for the active wallet — direct ERC-20 *and* Uniswap Permit2 allowances — with spenders named where known and unlimited allowances flagged, and **revoke** any with a reviewed, tracked transaction. Discovery scans on-chain logs (needs an archive RPC for full history), bounded to the wallet's first tx; re-scans are incremental and update live over WSS.
-- **Safe multisig.** 
-  - Import an existing [Safe](https://safe.global) by address and work with it from a dedicated tab (`Overview | Proposals | Assets | Build`): propose ETH/ERC-20 transfers or owner/threshold changes, collect owner signatures locally by switching unlocked wallets (hot, Ledger, or Trezor) until the threshold is met, then execute — or reject with a same-nonce cancellation. No external Safe service; everything is local until on-chain broadcast. (Primarily designed for personal Safes; org support is on the roadmap.)
-  - **Build** curated ecosystem actions as proposals — wrap/unwrap WETH, stake with Lido, wrap/unwrap wstETH, request/claim a Lido withdrawal — with any required token approval batched atomically into the same proposal. Callisto builds and decodes the call for review; it never signs raw calldata. (EOAs reach these via WalletConnect + the dApp's own UI; a Safe can't, so it gets curated on-Safe preparation.)
-  - **Distributed signing** — owners on different machines can collaborate without a Safe transaction service: **Export** a proposal (copy-paste text or a file), a co-owner **Imports** it, reviews, and signs, then sends a signature envelope back. On import Callisto recomputes the `safeTxHash` from the transaction fields and verifies every signature recovers to a current owner — it never trusts the envelope's contents.
-- **WalletConnect.** 
-  - Connect Callisto to web dApps (Uniswap, CoW Swap, …) as a wallet: paste the WC link, approve a session exposing your active wallet, then review and sign the dApp's `eth_sendTransaction` / `personal_sign` / `eth_signTypedData_v4` requests here. The WC v2 protocol is implemented from scratch (no Go SDK, no new dependencies); hot, Ledger, and Trezor (incl. native typed-data) are all supported.
-- **History.** 
-  - A local record of every transaction Callisto prepared — status, gas, explorer links — in an embedded SQLite database. Select a row for full details.
+- **Networks.** One-click **Switch chain** across Ethereum, Base, Arbitrum One, Optimism, Polygon, zkSync Era, BNB Smart Chain and Robinhood Chain, each with a default public RPC. Ethereum defaults to a maintainer-run **archive** node and fails over to [Flashbots Protect](https://protectrpc.flashbots.net/about). Add your own `https://` or `wss://` endpoints (optional bearer auth). Callisto never switches chain on its own: an endpoint that stops answering is flagged and retried.
+- **Hot wallets.** Import a BIP-39 seed once and set a passphrase; it is stored only as a scrypt + AES-GCM keystore. Change passphrase, reveal a key, export an encrypted backup, derive more accounts, import a raw key / MetaMask JSON / watch-only address, idle auto-lock, Touch ID unlock on macOS.
+- **Hardware wallets.** Ledger and Trezor over direct USB — **no Trezor Suite or Bridge needed**. Trezor hidden (passphrase) wallets are supported.
+- **Balances.** ETH and ERC-20 holdings are discovered from on-chain transfer history and refresh on their own. Hide spam tokens, or add a token by address. The native asset and explorer follow the connected chain.
+- **ENS everywhere.** Addresses show their primary ENS name (forward-verified); recipient fields accept names or EIP-55-checked addresses.
+- **Send.** ETH or ERC-20 with a decoded pre-signature review (calldata, nonce, EIP-1559 fees, max fee) and a **Standard / Fast / Rapid** fee priority. Inclusion and execution status are tracked live.
+- **Simulation before signing.** Every review simulates the transaction through your own RPC — no third-party service. A transaction that would **revert** is flagged with its decoded reason; **Simulate…** previews the asset changes. Covers Send, WalletConnect requests and Safe proposals, including Safes below their threshold.
+- **Approvals.** Every outstanding ERC-20 and Permit2 allowance for the active wallet, unlimited ones flagged, each revocable with a reviewed transaction. Full history needs an archive RPC.
+- **Safe multisig.** Import a [Safe](https://safe.global) by address — no Safe transaction service involved.
+  - **Propose** transfers or owner/threshold changes, collect signatures by switching unlocked owners (hot, Ledger, Trezor), then execute — or reject with a same-nonce cancellation.
+  - **Build** curated actions as proposals: wrap/unwrap WETH, Lido stake / wrap / withdraw / claim, Aave v3 borrow. Required approvals are batched in, and **multi-step actions** run as one atomic transaction (MultiSend) — Aave v3 **borrow and send** borrows a token and transfers it on, both or neither.
+  - **Review** lists what a proposal's calldata does, call by call, decoded from the bytes rather than its label.
+  - **Distributed signing**: export a proposal as text or a file, a co-owner imports, signs and sends a signature back. On import the `safeTxHash` is recomputed and every signature checked against the current owners.
+- **WalletConnect.** Paste a dApp's WC link, approve a session, then review and sign its transaction, `personal_sign` and typed-data requests. WC v2 is implemented from scratch; hot, Ledger and Trezor all work.
+- **History.** A local record of every transaction Callisto prepared, with status, gas and explorer links.
 
 ## Install & run
 
 ### Download a release (recommended)
 
-Get the latest build from the **[releases page](https://github.com/pasiphae00/callisto/releases)**:
+From the **[releases page](https://github.com/pasiphae00/callisto/releases)**:
 
 1. Download the archive for your platform — `Callisto-v<version>-darwin-arm64.zip` / `-darwin-amd64.zip` (macOS) or `-linux-amd64.tar.gz` (Linux).
-2. **(Recommended) verify it:** `shasum -a 256 -c SHA256SUMS`. `SHA256SUMS` is itself ed25519-signed (`SHA256SUMS.sig`) with the maintainer key — the same key Callisto's in-app updater checks.
+2. **(Recommended) verify it:** `shasum -a 256 -c SHA256SUMS`. `SHA256SUMS` is ed25519-signed (`SHA256SUMS.sig`) with the maintainer key the in-app updater also checks.
 3. Unzip and, on macOS, move **`Callisto.app`** to **/Applications**.
 
-macOS builds are **Developer ID signed and notarized by Apple**, so they open on first launch with no Gatekeeper prompt.
+macOS builds are Developer ID signed and notarized, so they open with no Gatekeeper prompt. On **Linux**, hardware wallets need the usual `udev` rules, and Touch ID unlock is macOS-only.
 
-**Linux** runs with near-complete feature parity — the same wallets, Safe, WalletConnect, and self-updater. Two differences: hardware wallets need the usual `udev` rules for non-root device access, and the Touch-ID/Keychain unlock is macOS-only (Linux uses the passphrase, which always works). Native OS keychain backends for Linux/Windows are on the roadmap.
-
-**Updating:** Settings → **Check for updates** — Callisto pulls the newest release, verifies it against the maintainer key, installs it, and restarts. Your wallets, RPC config, and history are preserved (they live in your OS config directory, outside the app bundle).
+**Updating:** Settings → **Check for updates** verifies the newest release against the maintainer key, installs it and restarts. Wallets, RPC config and history are kept.
 
 ### Build from source
 
-Needs **Go 1.24+** and a C toolchain (Fyne uses CGo — see Fyne's [prerequisites](https://docs.fyne.io/started/); on macOS the Xcode command-line tools suffice).
+Needs **Go 1.26+** and a C toolchain (Fyne uses CGo — see its [prerequisites](https://docs.fyne.io/started/)).
 
 ```sh
 git clone https://github.com/pasiphae00/callisto.git
@@ -87,46 +75,42 @@ cd callisto
 go run ./cmd/callisto
 ```
 
-Or build a binary (`go build -o callisto ./cmd/callisto`) or a native app bundle (`make package-mac` / `make package-linux`) — see [RELEASING.md](RELEASING.md).
+For a native app bundle, `make package-mac` / `make package-linux` — see [RELEASING.md](RELEASING.md).
 
 ## Quick start
 
-1. **Connect.** Callisto auto-connects to its default mainnet endpoint on first launch (status dot turns green). Replace it, disable auto-connect, or add your own endpoints in **Settings**.
-2. **Add a wallet.** **Wallets → Add hot wallet…** (use a *throwaway/test* seed to experiment): enter the phrase once, pick account(s), set a passphrase. Or **Add hardware…** for a Ledger/Trezor — plug in, unlock the device, confirm on-device (no extra software).
-3. **Assets** → view balances (refresh automatically; spam hidden).
-4. **Approvals** → manage ERC20 token approvals (one-click revoke).
-4. **Send** → pick an asset, enter recipient (address or ENS) and amount, **Prepare transfer**, review, **Sign & send**.
-5. **Safe** (optional) → **Import Safe…** by address, propose a transfer or owner/threshold change, collect signatures (unlock each owner in **Wallets** → **Sign**), then **Execute** at threshold.
-6. **WalletConnect** → start and manage WalletConnect sessions with Callisto-managed wallets.
-6. **History** → track what you've sent; select a row for details and an explorer link.
+1. **Connect.** Callisto auto-connects to its default mainnet endpoint (status dot turns green). Change endpoints or chain in **Settings**.
+2. **Add a wallet.** **Wallets → Add hot wallet…** (use a throwaway seed to experiment), or **Add hardware…** for a Ledger/Trezor.
+3. **Assets** → balances. **Approvals** → review and revoke allowances.
+4. **Send** → asset, recipient (address or ENS), amount, **Prepare transfer**, review, **Sign & send**.
+5. **Safe** → **Import Safe…**, propose a transfer or a **Build** action, sign with each owner, **Execute** at threshold.
+6. **WalletConnect** → connect to dApps. **History** → what you've sent.
 
 ## Security model
 
-- **Seeds are stored only as encrypted keystores — never in the clear.** A hot wallet's BIP-39 seed is sealed with **scrypt + AES-256-GCM** under your chosen passphrase in a `0600` file. The config holds only inert *descriptors* (label, address, derivation path), never key material. Deleting a wallet securely wipes its keystore once unreferenced.
-- **Keys are held in memory only while unlocked** and zeroed on lock, idle auto-lock, disconnect, or exit. HD derivation (BIP-32/44) is implemented in-house on the secp256k1 primitives go-ethereum already vendors — no extra dependency in the signing path. On macOS you can optionally cache the unlock key in the Secure-Enclave-backed Keychain for Touch ID unlock; the passphrase always remains a fallback.
-- **Your recovery phrase is your backup.** The passphrase protects the on-disk keystore; it is never persisted and does not replace your seed. Best-effort file wiping isn't a guaranteed secure-erase on modern SSDs — keep your phrase safe offline.
-- **Hardware wallets** keep keys on the device; Callisto only requests signatures that you confirm there.
-- **No outbound connections except the RPC endpoint and services you use.** The default is a maintainer-run archive endpoint (with a Flashbots Protect RPC fallback), replaceable anytime. Its bearer token is a **shared access key** baked into release builds (rate-limited server-side), not a per-user secret. 
-- **No telemetry, user tracking, or metrics collection.** for maximum privacy, use your own node as the RPC, or Flashbots Protect (optional by default).
-- **Updates are signature-verified.** The in-app updater installs a release only after its `SHA256SUMS` verifies against an embedded ed25519 maintainer key **and** the artifact's hash matches — checked before anything is written.
-- **Untrusted input is sanitized.** On-chain token names/symbols, ENS names, and dApp-supplied text are stripped of bidi/zero-width/control characters before display, so a scam token can't spoof a legitimate one; the WalletConnect review decodes token approvals/transfers so an "approve unlimited" can't hide in raw calldata.
+- **Seeds are stored only encrypted.** scrypt + AES-256-GCM under your passphrase, in a `0600` file. The config holds descriptors only, never key material.
+- **Keys are in memory only while unlocked**, and zeroed on lock, auto-lock, disconnect or exit. HD derivation is implemented in-house on go-ethereum's secp256k1 — no extra dependency in the signing path.
+- **Your recovery phrase is your backup.** The passphrase is never stored and does not replace it. File wiping is best-effort on SSDs.
+- **Hardware wallets** keep keys on the device; Callisto only requests signatures you confirm there.
+- **Every signature follows a decoded review**, and a transaction is signed only on the chain it was reviewed on.
+- **No telemetry.** The only outbound connections are your RPC endpoint and services you use (WalletConnect relay, update check). The default endpoint's bearer token is a shared, rate-limited access key, not a secret. For maximum privacy, use your own node.
+- **Updates are signature-verified** against an embedded ed25519 maintainer key before anything is written.
+- **Untrusted text is sanitized.** Token names, ENS names and dApp-supplied text are stripped of bidi/zero-width/control characters, and approvals are decoded so an "approve unlimited" can't hide in calldata or behind a label.
 
 > ### ⚠ Not yet formally audited
 >
-> Callisto has **not** had a professional third-party security audit. It has had an
-> internal, source-level review (**[docs/security-review-2026-07.md](docs/security-review-2026-07.md)**) —
-> the cryptographic core (keystore, HD derivation, signed updates) was reviewed and the
-> findings from that pass are fixed — but that is **not** a substitute for an independent
-> audit. Until one is done, treat this as pre-1.0, pre-audit software: **prefer test
-> networks and small amounts, use throwaway keys, and review every transaction on-screen.**
+> Callisto has had an internal source-level review
+> ([docs/security-review-2026-07.md](docs/security-review-2026-07.md)) but **no independent
+> security audit**. Treat it as pre-1.0 software: **prefer small amounts and review every
+> transaction on-screen.** To report a problem, see [SECURITY.md](SECURITY.md).
 
 ## Configuration & data
 
-Stored under your OS config directory (e.g. `~/Library/Application Support/callisto/` on macOS), managed in-app:
+Under your OS config directory (`~/Library/Application Support/callisto/` on macOS):
 
-- `config.json` — RPC endpoints, wallet descriptors, imported Safes (address + cached owners/threshold + local labels), added tokens (no secrets; atomic, `0600`).
-- `keystores/<id>.json` — per-hot-wallet encrypted seed keystores (scrypt + AES-256-GCM), `0600` in a `0700` directory. The only place seed material is stored, and only ever in cipher form.
-- `callisto.db` — SQLite: transaction history, Safe proposals + signatures, discovered/hidden tokens, and the contract address book.
+- `config.json` — RPC endpoints, wallet descriptors, imported Safes, added tokens. No secrets.
+- `keystores/<id>.json` — encrypted hot-wallet seeds; the only place seed material is stored.
+- `callisto.db` — SQLite: history, Safe proposals and signatures, discovered/hidden tokens, address book.
 
 ## Development
 
@@ -158,34 +142,39 @@ The GUI (`internal/ui`) is a thin layer over independent domain packages; the do
 | `internal/assets` | ETH + ERC-20 detection, discovery, metadata, unit conversion |
 | `internal/tx` | Build, gas estimation, assembly, broadcast, inclusion |
 | `internal/sim` | Pre-sign simulation: endpoint capability probe, revert check, asset diffs |
-| `internal/safe` | Safe multisig: reads, safeTxHash, exec/admin encoding, proposals |
+| `internal/safe` | Safe multisig: reads, safeTxHash, exec/admin encoding, MultiSend, proposals, envelopes |
+| `internal/actions` | Curated ecosystem actions for the Safe Build tab (WETH, Lido, Aave v3) + calldata decoding |
+| `internal/approvals` | ERC-20 + Permit2 allowance discovery and revocation |
 | `internal/walletconnect` | WalletConnect v2 Sign (relay, envelope crypto, session engine) |
 | `internal/history` | Transaction lifecycle records |
 | `internal/config`, `internal/store` | JSON settings; SQLite store |
+| `internal/updater` | Signature-verified in-app self-update |
+| `internal/textsafe` | Sanitizes untrusted display strings |
 
-See [`DESIGN.md`](DESIGN.md) for the original full specification and [`PRINCIPLES.md`](PRINCIPLES.md) for development principles.
-
-Contributions follow the workflow in [`RELEASING.md`](RELEASING.md).
+See [`DESIGN.md`](DESIGN.md) for the specification, [`PRINCIPLES.md`](PRINCIPLES.md) for development principles, and [`RELEASING.md`](RELEASING.md) for the contribution workflow.
 
 ## Roadmap
 
-Still to come (designed, pending implementation):
-
-- **Simulation for Safe batches**: `DelegateCall`/MultiSend proposals get the revert check today, but an asset preview needs a signature-bypass state override; ERC-721/1155 deltas to follow.
-- **More curated Safe actions** (e.g. Uniswap V3 trades, Aave v3) and **multi-step Safe recipes** (MultiSend for fixed sequences; DeFiSaver-style parameter piping later).
-- **OS keychain on more platforms**: Touch ID / macOS Keychain ships today; Linux Secret Service and Windows DPAPI backends to follow.
-- **More signer types**: support for more hardware signers (incl. GridPlus Lattice, pending a Go SDK) and additional account types.
+- **Asset preview for Safe batches** (MultiSend proposals get the revert check today), and ERC-721/1155 deltas.
+- **More Safe actions**: Aave v3 supply/repay/withdraw and L2 markets, Uniswap V3 trades, more fixed sequences, and output-piping recipes where a step uses an earlier step's result.
+- **OS keychain on Linux and Windows.**
+- **More signers**: GridPlus Lattice (pending a Go SDK) and additional account types.
 
 ## Credits
 
-- Callisto imagery: NASA/JPL's [Galileo](https://solarsystem.nasa.gov/) mosaic of Jupiter's moon Callisto (public domain).
-- Addresses and numeric values are set in [Berkeley Mono](https://usgraphics.com/products/berkeley-mono) by U.S. Graphics Company, bundled and embedded under the project's font license.
-- `internal/signer/hardware/usbwallet` is a local, patched fork of three files from [go-ethereum](https://github.com/ethereum/go-ethereum)'s `accounts/usbwallet` (LGPL-3.0-or-later; license and attribution preserved in-file).
+- Imagery: NASA/JPL's [Galileo](https://solarsystem.nasa.gov/) mosaic of Callisto (public domain).
+- Type: [Berkeley Mono](https://usgraphics.com/products/berkeley-mono) by U.S. Graphics Company — proprietary, bundled under a separate font license, **not** covered by the GPL.
+- `internal/signer/hardware/usbwallet` is a patched fork of go-ethereum's `accounts/usbwallet` (LGPL-3.0-or-later; notices kept in-file).
 
 ## License
+
+GPL-3.0-or-later: see [LICENSE](LICENSE) and [NOTICE](NOTICE). Callisto comes with no
+warranty; read the [disclaimer](DISCLAIMER.md) before you trust it with funds. Releases
+bundle these files plus `THIRD-PARTY-LICENSES.txt` for the linked dependencies.
+
 ```
 Callisto
-Copyright (©)2026 pasiphae
+Copyright (C) 2026 The Callisto Authors
 
 This program is free software: you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by

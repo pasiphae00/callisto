@@ -18,12 +18,7 @@ import (
 func (p *settingsPane) buildFeesBox() fyne.CanvasObject {
 	header := widget.NewLabelWithStyle("Transaction fees", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 
-	summary := widget.NewLabel(
-		"How aggressively new transactions bid for inclusion. This sets the priority fee only — " +
-			"the base fee is set by the network and is the same for everyone in a block.\n\n" +
-			"Tiers are derived from what transactions in recent blocks actually paid, so they " +
-			"track real conditions rather than a fixed number. You see the exact fee in the " +
-			"review step before signing.")
+	summary := widget.NewLabel("Sets the priority tip only; the network sets the base fee.")
 	summary.Wrapping = fyne.TextWrapWord
 
 	tiers := tx.Priorities()

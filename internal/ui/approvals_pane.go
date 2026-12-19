@@ -82,9 +82,22 @@ func (p *approvalsPane) build() fyne.CanvasObject {
 	p.autoChk.Checked = p.app.cfg.AutoDetectApprovals // set field directly; don't fire OnChanged at build
 
 	header := widget.NewLabelWithStyle("Approvals", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
-	help := widget.NewLabel("View and revoke outstanding ERC20 approvals and Uniswap Permit2 grants for the active wallet here.\n\nUnlimited approvals can be risky; revoke anything you don't recognize.\n\nApproval detection requires an archive endpoint for deep historical log scanning.\n\nThe first scan of an old wallet may be slow, later scans are incremental. Live updates are supported over WS/S.")
-
+	help := widget.NewLabel("ERC-20 and Permit2 allowances for the active wallet. Full history needs an archive endpoint.")
 	help.Wrapping = fyne.TextWrapWord
+
+	// Approvals are per chain: on a new connection drop the old chain's rows and
+	// its live watcher, then reload from cache if the pane is showing.
+	p.app.onConnChange(func() {
+		p.stopWatch()
+		p.items = nil
+		p.list.Refresh()
+		if !p.scanning {
+			p.status.SetText("")
+		}
+		if p.app.navShown("Approvals") {
+			p.onShow()
+		}
+	})
 
 	controls := indentToText(container.NewHBox(p.scanBtn, p.autoChk))
 	top := container.NewVBox(header, help, controls, p.status, p.progress, widget.NewSeparator())
@@ -185,16 +198,27 @@ func (p *approvalsPane) scan() {
 			p.scanning = false
 			p.scanBtn.Enable()
 			p.progress.Hide()
+			// The network or wallet changed mid-scan: keep the result in the cache
+			// (it's keyed by chain + owner) but don't show it under the new context.
+			curOwner, curConn, _, _ := p.activeContext()
+			stale := curConn != conn || curOwner != owner
 			if scanErr != nil {
 				p.status.SetText("")
-				dialog.ShowError(fmt.Errorf("could not scan approvals: %w\n\nThis usually means the active RPC doesn't serve log queries (or prunes them) — connect an archive endpoint in Settings.", scanErr), p.app.window)
+				if !stale {
+					dialog.ShowError(fmt.Errorf("could not scan approvals: %w\n\nThe active RPC may not serve (or may prune) log queries — use an archive endpoint.", scanErr), p.app.window)
+				}
+				return
+			}
+			if p.cache != nil {
+				_ = p.cache.Save(chainID, owner, found, newWM)
+			}
+			if stale {
+				p.status.SetText("")
+				p.onShow()
 				return
 			}
 			p.items = found
 			p.list.Refresh()
-			if p.cache != nil {
-				_ = p.cache.Save(chainID, owner, found, newWM)
-			}
 			if len(found) == 0 {
 				p.status.SetText("No outstanding approvals for " + address.Short(owner) + ".")
 			} else {
@@ -421,9 +445,9 @@ func (p *approvalsPane) signAndRevoke(prep tx.Prepared, ap approvals.Approval, i
 		return
 	}
 	signerObj, _, _ := p.app.currentSigner()
-	conn, ok := p.app.rpc.Active()
-	if !ok {
-		dialog.ShowError(fmt.Errorf("connection lost; reconnect and try again"), p.app.window)
+	conn, err := p.app.connForChain(prep.ChainID)
+	if err != nil {
+		dialog.ShowError(err, p.app.window)
 		return
 	}
 	client := conn.Client

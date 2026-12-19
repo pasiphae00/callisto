@@ -38,8 +38,7 @@ func newAssetsPane(a *App) *assetsPane {
 }
 
 func (p *assetsPane) build() fyne.CanvasObject {
-	return p.view.build("Assets",
-		"Balances update automatically on each new block detection; tokens held automatically populate.\n\nSelect a token and Hide it to remove spam and dust from the list. Add a token manually if it isn't detected.")
+	return p.view.build("Assets", "")
 }
 
 // onShow refreshes balances immediately when the pane is navigated to (bypassing the

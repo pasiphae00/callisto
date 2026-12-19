@@ -21,10 +21,12 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 
+	"github.com/pasiphae00/callisto/internal/actions"
 	"github.com/pasiphae00/callisto/internal/address"
 	"github.com/pasiphae00/callisto/internal/assets"
 	"github.com/pasiphae00/callisto/internal/chain"
 	"github.com/pasiphae00/callisto/internal/history"
+	"github.com/pasiphae00/callisto/internal/rpc"
 	"github.com/pasiphae00/callisto/internal/safe"
 	"github.com/pasiphae00/callisto/internal/signer"
 	"github.com/pasiphae00/callisto/internal/sim"
@@ -50,6 +52,10 @@ type safePane struct {
 
 	proposals []safe.Proposal
 
+	// tokenMeta caches token metadata for decoding proposal calldata; a zero entry
+	// means "looked up, unknown" so each token is only fetched once.
+	tokenMeta map[common.Address]actions.Token
+
 	// liveLoaded is set once on-chain Safe info has been read for the current
 	// selection; liveLoading guards against overlapping reads. Together they let a
 	// new-head handler load live info as soon as the RPC connects (auto-connect
@@ -59,13 +65,13 @@ type safePane struct {
 }
 
 func newSafePane(a *App) *safePane {
-	p := &safePane{app: a}
+	p := &safePane{app: a, tokenMeta: map[common.Address]actions.Token{}}
 	// The Assets sub-tab reuses the shared assetsView, keyed on the selected Safe's
 	// address — so discovery, persistence, hide/sort all work exactly as for EOAs.
 	p.assetsView = newAssetsView(a, "Select a Safe to view its balances.",
 		func() (common.Address, string, bool) {
 			desc, ok := p.selectedSafe()
-			if !ok {
+			if !ok || p.onOtherChain(desc) {
 				return common.Address{}, "", false
 			}
 			addr, err := address.Parse(desc.Address)
@@ -102,12 +108,9 @@ func (p *safePane) build() fyne.CanvasObject {
 	p.proposalBox = container.NewVBox()
 
 	header := widget.NewLabelWithStyle("Safe multisig", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
-	help := widget.NewLabel("Import an existing Safe by address to use Callisto to prepare and execute Safe transactions. You can Propose a transaction or an owner/threshold change, then collect owner signatures until the threshold is met.\n\nTo sign a Proposal, unlock and switch to owner accounts in the Wallets tab and click Sign.")
-	help.Wrapping = fyne.TextWrapWord
 
 	top := container.NewVBox(
 		header,
-		help,
 		container.NewBorder(nil, nil, nil, container.NewHBox(importBtn, removeBtn, refreshBtn), p.safeSelect),
 		widget.NewSeparator(),
 	)
@@ -118,8 +121,7 @@ func (p *safePane) build() fyne.CanvasObject {
 	// details/owners/actions; Assets the (shared) balances view.
 	overview := container.NewVScroll(p.detailsBox)
 	proposals := container.NewVScroll(p.proposalBox)
-	assetsTab := p.assetsView.build("",
-		"Tokens held by this Safe, detected automatically on each block. Hide spam to keep the list clean.")
+	assetsTab := p.assetsView.build("", "")
 	p.proposalsTab = container.NewTabItem("Proposals", proposals)
 	p.tabs = container.NewAppTabs(
 		container.NewTabItem("Overview", overview),
@@ -136,14 +138,19 @@ func (p *safePane) build() fyne.CanvasObject {
 		}
 	}
 
-	// Auto-connect finishes asynchronously, often after this pane is first built,
-	// so refreshLiveInfo may have run while still disconnected and fallen back to
-	// cached details. Once a connection is up (new heads arrive), load live info
-	// for the selected Safe — guarded by liveLoaded so this runs once per
-	// selection, not on every block.
+	// A new connection (startup auto-connect, chain switch, failover) means the
+	// live Safe state must be re-read — or, on another chain, flagged as such.
+	p.app.onConnChange(func() {
+		p.liveLoaded = false
+		p.buildView.reloadActions()
+		if desc, ok := p.selectedSafe(); ok {
+			p.refreshLiveInfo(desc)
+		}
+	})
+	// Retry a failed live read on later heads, but only while the pane is shown.
 	p.app.rpc.OnNewHead(func(*types.Header) {
 		fyne.Do(func() {
-			if p.liveLoaded || p.liveLoading {
+			if p.liveLoaded || p.liveLoading || !p.app.navShown("Safe") {
 				return
 			}
 			if desc, ok := p.selectedSafe(); ok {
@@ -185,7 +192,51 @@ func (p *safePane) safeOption(s safe.Descriptor) string {
 	if a, err := address.Parse(s.Address); err == nil {
 		short = address.Short(a)
 	}
-	return fmt.Sprintf("%s — %s", label, short)
+	opt := fmt.Sprintf("%s — %s", label, short)
+	if s.ChainID != 1 { // name the chain when it isn't the default, to tell twins apart
+		opt += " · " + chainLabel(s.ChainID)
+	}
+	return opt
+}
+
+// chainLabel is the display name for a chain ID ("chain N" when unknown).
+func chainLabel(id uint64) string {
+	if info, ok := chain.Lookup(id); ok {
+		return info.Name
+	}
+	return fmt.Sprintf("chain %d", id)
+}
+
+// onOtherChain reports whether an RPC is connected but to a different chain than
+// the Safe lives on. Nothing may be read, proposed, or executed for it then: the
+// same address on another chain is a different (or nonexistent) contract.
+func (p *safePane) onOtherChain(desc safe.Descriptor) bool {
+	conn, ok := p.app.rpc.Active()
+	return ok && conn.ChainID.Uint64() != desc.ChainID
+}
+
+// safeConn returns the active connection when it is on the Safe's chain, or a
+// user-facing error saying what to do.
+func (p *safePane) safeConn(desc safe.Descriptor) (*rpc.Connection, error) {
+	conn, ok := p.app.rpc.Active()
+	if !ok {
+		return nil, fmt.Errorf("connect an RPC endpoint first")
+	}
+	if conn.ChainID.Uint64() != desc.ChainID {
+		return nil, fmt.Errorf("this Safe is on %s, but Callisto is connected to %s — switch chain in Settings",
+			chainLabel(desc.ChainID), conn.ChainInfo.Name)
+	}
+	return conn, nil
+}
+
+// onShow runs each time the Safe pane is navigated to.
+func (p *safePane) onShow() {
+	if p.tabs != nil && p.tabs.Selected() != nil && p.tabs.Selected().Text == "Assets" {
+		p.assetsView.reload()
+	}
+	if desc, ok := p.selectedSafe(); ok && !p.liveLoaded {
+		p.refreshLiveInfo(desc)
+	}
 }
 
 // selectedSafe returns the descriptor for the current dropdown selection.
@@ -206,7 +257,7 @@ func (p *safePane) onSafeSelected() {
 		p.detailsBox.Refresh()
 		p.proposalBox.Objects = nil
 		p.proposalBox.Refresh()
-		p.status.SetText("No Safe selected. Import one to begin.")
+		p.status.SetText("No Safe selected — import one by address.")
 		p.assetsView.reload()
 		p.relayout()
 		return
@@ -226,7 +277,7 @@ func (p *safePane) onSafeSelected() {
 func (p *safePane) renderDetails(desc safe.Descriptor) {
 	rows := [][2]string{
 		{"Address", desc.Address},
-		{"Chain", fmt.Sprintf("%d", desc.ChainID)},
+		{"Chain", fmt.Sprintf("%s (%d)", chainLabel(desc.ChainID), desc.ChainID)},
 		{"Threshold", fmt.Sprintf("%d of %d owners", desc.Threshold, len(desc.Owners))},
 	}
 	if desc.Version != "" {
@@ -312,7 +363,13 @@ func (p *safePane) editOwnerLabel(desc safe.Descriptor, ownerAddr string) {
 func (p *safePane) refreshLiveInfo(desc safe.Descriptor) {
 	conn, ok := p.app.rpc.Active()
 	if !ok {
-		p.status.SetText("Showing cached Safe details. Connect an RPC in Settings for live owners, threshold, and nonce.")
+		p.status.SetText("Not connected — showing cached details.")
+		return
+	}
+	if conn.ChainID.Uint64() != desc.ChainID {
+		p.status.SetText(fmt.Sprintf("This Safe is on %s; connected to %s. Switch chain in Settings to use it.",
+			chainLabel(desc.ChainID), conn.ChainInfo.Name))
+		p.assetsView.reload() // clears the balances: they'd be another chain's
 		return
 	}
 	if p.liveLoading {
@@ -331,24 +388,51 @@ func (p *safePane) refreshLiveInfo(desc safe.Descriptor) {
 		info, ierr := safe.ReadInfo(ctx, client, safeAddr)
 		fyne.Do(func() {
 			p.liveLoading = false
+			// The connection or selection moved on while this read ran: its result
+			// describes something no longer on screen. Re-read for what is.
+			cur, _ := p.app.rpc.Active()
+			sel, _ := p.selectedSafe()
+			if cur != conn || sel.ID != desc.ID {
+				if sel.ID != "" {
+					p.refreshLiveInfo(sel)
+				}
+				return
+			}
 			if ierr != nil {
 				p.status.SetText("Could not read Safe: " + ierr.Error())
 				return
 			}
 			p.liveLoaded = true
-			updated := mergeInfo(desc, info, conn.ChainID.Uint64())
-			_ = p.app.cfg.UpsertSafe(updated)
-			_ = p.app.cfg.Save()
-			p.renderDetails(updated)
-			p.status.SetText(fmt.Sprintf("Ready · %s · nonce %d", conn.ChainInfo.Name, info.Nonce))
+			updated := mergeInfo(sel, info)
+			if !sameSafeState(sel, updated) {
+				_ = p.app.cfg.UpsertSafe(updated)
+				_ = p.app.cfg.Save()
+				p.renderDetails(updated)
+			}
+			p.status.SetText(fmt.Sprintf("%s · nonce %d", conn.ChainInfo.Name, info.Nonce))
 		})
 	}()
 }
 
+// sameSafeState reports whether two descriptors agree on everything read from
+// chain (threshold, version, owner set and order), so an unchanged refresh
+// doesn't rewrite the config file.
+func sameSafeState(a, b safe.Descriptor) bool {
+	if a.Threshold != b.Threshold || a.Version != b.Version || len(a.Owners) != len(b.Owners) {
+		return false
+	}
+	for i := range a.Owners {
+		if a.Owners[i] != b.Owners[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // mergeInfo folds fresh on-chain info into a descriptor, preserving client-side
-// owner labels for owners that are still present.
-func mergeInfo(desc safe.Descriptor, info safe.Info, chainID uint64) safe.Descriptor {
-	desc.ChainID = chainID
+// owner labels for owners that are still present. The descriptor's chain is never
+// changed: info is only ever read on the Safe's own chain.
+func mergeInfo(desc safe.Descriptor, info safe.Info) safe.Descriptor {
 	desc.Threshold = info.Threshold
 	desc.Version = info.Version
 	owners := make([]safe.OwnerLabel, 0, len(info.Owners))
@@ -415,7 +499,8 @@ func (p *safePane) doImport(chainID uint64, safeAddr common.Address, label strin
 				ID:      newWalletID(),
 				Label:   label,
 				Address: address.Format(safeAddr),
-			}, info, chainID)
+				ChainID: chainID,
+			}, info)
 			if err := p.app.cfg.UpsertSafe(desc); err != nil {
 				dialog.ShowError(err, p.app.window)
 				return
@@ -587,9 +672,9 @@ func (p *safePane) proposalRow(desc safe.Descriptor, prop safe.Proposal, conflic
 
 // showNewTransfer proposes an ETH/ERC-20 transfer from the Safe.
 func (p *safePane) showNewTransfer(desc safe.Descriptor) {
-	conn, ok := p.app.rpc.Active()
-	if !ok {
-		dialog.ShowError(fmt.Errorf("connect an RPC endpoint first"), p.app.window)
+	conn, cerr := p.safeConn(desc)
+	if cerr != nil {
+		dialog.ShowError(cerr, p.app.window)
 		return
 	}
 	safeAddr, err := address.Parse(desc.Address)
@@ -809,13 +894,12 @@ func (p *safePane) buildOwnerProposal(desc safe.Descriptor, safeAddr common.Addr
 // createProposal reads the Safe's current nonce, computes the canonical
 // safeTxHash on-chain, and persists a new proposal.
 func (p *safePane) createProposal(desc safe.Descriptor, safeAddr, innerTo common.Address, value *big.Int, data []byte, kind safe.ProposalKind, summary string) {
-	conn, ok := p.app.rpc.Active()
-	if !ok {
-		dialog.ShowError(fmt.Errorf("connect an RPC endpoint first"), p.app.window)
+	conn, cerr := p.safeConn(desc)
+	if cerr != nil {
+		dialog.ShowError(cerr, p.app.window)
 		return
 	}
 	client := conn.Client
-	chainID := new(big.Int).Set(conn.ChainID)
 
 	p.status.SetText("Preparing proposal…")
 	go func() {
@@ -835,7 +919,7 @@ func (p *safePane) createProposal(desc safe.Descriptor, safeAddr, innerTo common
 		}
 		prop := safe.Proposal{
 			SafeAddress: safeAddr,
-			ChainID:     chainID.Uint64(),
+			ChainID:     desc.ChainID,
 			To:          innerTo,
 			Value:       value,
 			Data:        data,
@@ -869,8 +953,8 @@ func (p *safePane) showProposalReview(desc safe.Descriptor, prop safe.Proposal) 
 		content.Refresh()
 	}
 	render()
-	d := dialog.NewCustom("Proposal", "Close", content, p.app.window)
-	d.Resize(fyne.NewSize(680, 560))
+	d := dialog.NewCustom("Proposal", "Close", container.NewVScroll(content), p.app.window)
+	d.Resize(fyne.NewSize(720, 620))
 	d.Show()
 }
 
@@ -880,15 +964,11 @@ func (p *safePane) showProposalReview(desc safe.Descriptor, prop safe.Proposal) 
 // reopening the dialog.
 func (p *safePane) reviewObjects(desc safe.Descriptor, prop safe.Proposal, render func()) []fyne.CanvasObject {
 	rows := [][2]string{
-		{"Action", prop.Description},
+		{"Label", prop.Description},
 		{"Status", proposalStatusWord(prop.Status)},
 		{"Signatures", fmt.Sprintf("%d of %d", len(prop.Signatures), desc.Threshold)},
 		{"Safe nonce", fmt.Sprintf("%d", prop.SafeNonce)},
 		{"safeTxHash", prop.SafeTxHash.Hex()},
-		{"To", address.Format(prop.To)},
-	}
-	if prop.Value != nil && prop.Value.Sign() > 0 {
-		rows = append(rows, [2]string{"Value", assets.FormatUnits(prop.Value, 18)})
 	}
 	if prop.CreatedAt > 0 {
 		rows = append(rows, [2]string{"Created", time.Unix(prop.CreatedAt, 0).Local().Format("2006-01-02 15:04")})
@@ -896,7 +976,30 @@ func (p *safePane) reviewObjects(desc safe.Descriptor, prop safe.Proposal, rende
 	grid := container.New(layout.NewFormLayout())
 	for _, r := range rows {
 		grid.Add(widget.NewLabelWithStyle(r[0], fyne.TextAlignLeading, fyne.TextStyle{Bold: true}))
-		grid.Add(monoLabel(r[1]))
+		v := monoLabel(r[1])
+		v.Wrapping = fyne.TextWrapBreak
+		grid.Add(v)
+	}
+
+	// What it does, decoded from the calldata itself (the label above is free text
+	// and, for an imported proposal, the sender's). Token metadata arrives async
+	// and re-renders, so amounts go from base units to human units.
+	decoded := describeSafeTx(prop.ChainID, prop.SafeAddress, prop.SafeTx(), p.tokenLookup)
+	p.fetchTokenMeta(desc, decoded.Tokens, render)
+	calls := container.NewVBox(widget.NewLabelWithStyle("Calls", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}))
+	for i, line := range decoded.Lines {
+		if len(decoded.Lines) > 1 {
+			line = fmt.Sprintf("%d. %s", i+1, line)
+		}
+		l := monoLabel(line)
+		l.Wrapping = fyne.TextWrapBreak
+		calls.Add(l)
+	}
+	if len(decoded.Lines) > 1 {
+		calls.Add(widget.NewLabel("One atomic transaction: all calls succeed or none do."))
+	}
+	if decoded.Warn != "" {
+		calls.Add(dangerBox(decoded.Warn))
 	}
 
 	// Signatures, showing the owner's label where one is set.
@@ -910,7 +1013,7 @@ func (p *safePane) reviewObjects(desc safe.Descriptor, prop safe.Proposal, rende
 		signers.Add(monoLabel("✓ " + who))
 	}
 
-	objs := []fyne.CanvasObject{grid, widget.NewSeparator(), signers}
+	objs := []fyne.CanvasObject{grid, widget.NewSeparator(), calls, widget.NewSeparator(), signers}
 
 	// For an executed proposal, link the execution tx; for a failed one, show why.
 	if prop.ExecutedTxHash != "" {
@@ -963,17 +1066,6 @@ func safeSimRun(desc safe.Descriptor, stx safe.SafeTx) simRun {
 
 // --- distributed signing: export / import proposals + signatures ------------
 
-// ownerAddresses returns the Safe's current owner addresses.
-func ownerAddresses(desc safe.Descriptor) []common.Address {
-	out := make([]common.Address, 0, len(desc.Owners))
-	for _, o := range desc.Owners {
-		if a, err := address.Parse(o.Address); err == nil {
-			out = append(out, a)
-		}
-	}
-	return out
-}
-
 // showExportProposal presents a shareable envelope (copy-paste text + save-to-file)
 // for a proposal, so a co-owner on another machine can import, review, and sign it.
 // The envelope carries the transaction details and any signatures collected so far —
@@ -986,7 +1078,7 @@ func (p *safePane) showExportProposal(desc safe.Descriptor, prop safe.Proposal) 
 		return
 	}
 
-	info := widget.NewLabel("Send this to a co-owner. They import it in Callisto, review, sign as an owner, then send a signature envelope back to you. It contains the transaction details and the signatures collected so far — no keys or secrets.")
+	info := widget.NewLabel("Share with a co-owner to import, sign, and send back. Contains the transaction and collected signatures — no keys.")
 	info.Wrapping = fyne.TextWrapWord
 	blob := widget.NewMultiLineEntry()
 	blob.SetText(text)
@@ -1045,7 +1137,7 @@ func (p *safePane) showImportProposal(desc safe.Descriptor) {
 	entry.SetPlaceHolder("Paste a proposal or signature envelope here…")
 	entry.Wrapping = fyne.TextWrapBreak
 
-	info := widget.NewLabel("Paste an envelope shared by a co-owner, or load it from a file. Callisto recomputes the safeTxHash from the details and verifies every signature against this Safe's current owners before accepting anything.")
+	info := widget.NewLabel("Paste or load a co-owner's envelope. The hash is recomputed and every signature checked against the current owners.")
 	info.Wrapping = fyne.TextWrapWord
 	// Native open panel on macOS; Fyne's dialog elsewhere (so file load works on Linux).
 	loadBtn := widget.NewButton("Load from file…", func() {
@@ -1129,7 +1221,7 @@ func (p *safePane) doImportEnvelope(desc safe.Descriptor, raw string) {
 	// Authoritative safeTxHash: on-chain when connected (exactly what owners signed),
 	// local EIP-712 otherwise.
 	var hash common.Hash
-	if conn, ok := p.app.rpc.Active(); ok {
+	if conn, cerr := p.safeConn(desc); cerr == nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		if h, herr := tx.OnChainHash(ctx, conn.Client, safeAddr); herr == nil {
 			hash = h
@@ -1140,7 +1232,7 @@ func (p *safePane) doImportEnvelope(desc safe.Descriptor, raw string) {
 		hash = tx.LocalHash(new(big.Int).SetUint64(desc.ChainID), safeAddr)
 	}
 
-	valid, rejected := env.Verify(hash, ownerAddresses(desc))
+	valid, rejected := env.Verify(hash, ownerAddrs(desc))
 	p.mergeImported(desc, env, hash, valid, rejected)
 }
 
@@ -1275,19 +1367,19 @@ func (p *safePane) signGuidance(desc safe.Descriptor, prop safe.Proposal) string
 		if ownerUnlocked {
 			return "Threshold met — ready to execute with " + address.Short(s.Address()) + " (it pays the gas)."
 		}
-		return "Threshold met. Unlock any owner in the Wallets tab to execute (it pays the gas)."
+		return "Threshold met. Unlock a wallet to execute (it pays the gas)."
 	}
 	if !ok {
-		return "Unlock an owner wallet in the Wallets tab, then Sign. Switch wallets to collect more signatures."
+		return "Unlock an owner wallet in Wallets to sign."
 	}
 	if !isOwner(desc, s.Address()) {
 		return "The unlocked wallet (" + address.Short(s.Address()) + ") is not an owner of this Safe."
 	}
 	if prop.SignedBy(s.Address()) {
-		return "This owner has already signed. Unlock a different owner to add another signature."
+		return "This owner has already signed — unlock another owner."
 	}
 	if len(prop.Signatures)+1 >= int(desc.Threshold) {
-		return "Ready to sign with " + address.Short(s.Address()) + ". This would be the final signature — use Sign & execute to finish in one step, or Sign to collect it without executing yet."
+		return "Ready to sign with " + address.Short(s.Address()) + " — the final signature."
 	}
 	return "Ready to sign with " + address.Short(s.Address()) + "."
 }
@@ -1375,9 +1467,9 @@ func (p *safePane) executeProposal(desc safe.Descriptor, prop safe.Proposal, aft
 		dialog.ShowError(fmt.Errorf("unlock an owner wallet to execute (it pays the gas)"), p.app.window)
 		return
 	}
-	conn, ok := p.app.rpc.Active()
-	if !ok {
-		dialog.ShowError(fmt.Errorf("connect an RPC endpoint first"), p.app.window)
+	conn, cerr := p.safeConn(desc)
+	if cerr != nil {
+		dialog.ShowError(cerr, p.app.window)
 		return
 	}
 	// Reload the proposal to pack the freshest signature set.
@@ -1451,7 +1543,7 @@ func (p *safePane) executeProposal(desc safe.Descriptor, prop safe.Proposal, aft
 			}
 			// Started from here so the dialog handle is already assigned; the
 			// inclusion result replaces this dialog rather than stacking on it.
-			go p.trackExecInclusion(desc, prop, recID, hash, info, execDlg)
+			go p.trackExecInclusion(desc, prop, recID, client, hash, info, execDlg)
 		})
 	}()
 }
@@ -1460,14 +1552,10 @@ func (p *safePane) executeProposal(desc safe.Descriptor, prop safe.Proposal, aft
 // marks the history record included/failed, updates the proposal on a revert, and
 // replaces the "Execution submitted" dialog with a result dialog (matching the
 // Send flow) so the user gets clear confirmation that the execution landed.
-func (p *safePane) trackExecInclusion(desc safe.Descriptor, prop safe.Proposal, recID int64, hash common.Hash, info chain.Info, execDlg *dialog.CustomDialog) {
-	conn, ok := p.app.rpc.Active()
-	if !ok {
-		return
-	}
+func (p *safePane) trackExecInclusion(desc safe.Descriptor, prop safe.Proposal, recID int64, client rpc.Client, hash common.Hash, info chain.Info, execDlg *dialog.CustomDialog) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
-	receipt, err := tx.WaitForReceipt(ctx, conn.Client, hash)
+	receipt, err := tx.WaitForReceipt(ctx, client, hash)
 	if err != nil {
 		fyne.Do(func() { p.status.SetText("Could not confirm execution: " + err.Error()) })
 		return
@@ -1476,7 +1564,7 @@ func (p *safePane) trackExecInclusion(desc safe.Descriptor, prop safe.Proposal, 
 	blockNum := receipt.BlockNumber.Int64()
 
 	var blockTime int64
-	if head, herr := conn.Client.HeaderByNumber(ctx, receipt.BlockNumber); herr == nil && head != nil {
+	if head, herr := client.HeaderByNumber(ctx, receipt.BlockNumber); herr == nil && head != nil {
 		blockTime = int64(head.Time)
 	}
 	if p.app.history != nil && recID != 0 {
@@ -1535,9 +1623,9 @@ func (p *safePane) rejectProposal(desc safe.Descriptor, prop safe.Proposal) {
 }
 
 func (p *safePane) createRejection(desc safe.Descriptor, prop safe.Proposal) {
-	conn, ok := p.app.rpc.Active()
-	if !ok {
-		dialog.ShowError(fmt.Errorf("connect an RPC endpoint first"), p.app.window)
+	conn, cerr := p.safeConn(desc)
+	if cerr != nil {
+		dialog.ShowError(cerr, p.app.window)
 		return
 	}
 	client := conn.Client

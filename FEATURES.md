@@ -41,7 +41,7 @@ _Import an existing Safe by address and manage it from a dedicated tab — no ex
 ![safe overview](./images/UX-6.png)
 
 
-_The Build tab prepares curated ecosystem actions — wrap/unwrap WETH, stake with Lido — as reviewed Safe proposals, batching any required token approval into the same transaction._
+_The Build tab prepares curated ecosystem actions — wrap/unwrap WETH, stake with Lido, borrow from Aave v3 (optionally sending the borrowed amount on, atomically) — as reviewed Safe proposals, batching any required token approval into the same transaction._
 
 ![safe build tab](./images/UX-8.png)
 

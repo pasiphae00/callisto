@@ -75,6 +75,67 @@ func TestSaveEditRenameAndURL(t *testing.T) {
 	}
 }
 
+// Editing an endpoint must keep the fields the form doesn't show. Dropping the
+// auth reference used to leave the Ganymede endpoint unable to authenticate after
+// a mere rename.
+func TestSaveEditKeepsHiddenFieldsAndPosition(t *testing.T) {
+	test.NewApp()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+
+	cfg := &config.Config{}
+	_ = cfg.UpsertEndpoint(rpc.Endpoint{Name: "archive", URL: "wss://archive.example", AuthRef: "ganymede", ChainID: 1})
+	_ = cfg.UpsertEndpoint(rpc.Endpoint{Name: "other", URL: "https://other.example"})
+	p := newSettingsPane(New(cfg, nil))
+	_ = p.build()
+
+	p.saveEdit("archive", "my archive", "wss://archive.example", false)
+	got := cfg.Endpoints[0]
+	if got.Name != "my archive" {
+		t.Fatalf("renamed endpoint should stay first in the list, got %+v", cfg.Endpoints)
+	}
+	if got.AuthRef != "ganymede" || got.ChainID != 1 {
+		t.Errorf("rename dropped hidden fields: %+v", got)
+	}
+
+	// A new URL may be another chain: the cached chain ID is cleared, auth kept.
+	p.saveEdit("my archive", "my archive", "wss://elsewhere.example", false)
+	got = cfg.Endpoints[0]
+	if got.URL != "wss://elsewhere.example" || got.ChainID != 0 || got.AuthRef != "ganymede" {
+		t.Errorf("after URL change: %+v", got)
+	}
+
+	// Renaming onto an existing name is refused rather than clobbering it.
+	p.app.window = test.NewWindow(nil) // the refusal is an error dialog
+	defer p.app.window.Close()
+	p.saveEdit("my archive", "other", "wss://elsewhere.example", false)
+	if o, _ := cfg.EndpointByName("other"); o.URL != "https://other.example" || len(cfg.Endpoints) != 2 {
+		t.Errorf("rename onto an existing endpoint clobbered it: %+v", cfg.Endpoints)
+	}
+}
+
+// Switch chain dials the user's own version of a built-in endpoint when they have
+// edited it, not the catalog URL.
+func TestChainTargetPrefersUserEditedEndpoint(t *testing.T) {
+	test.NewApp()
+	var base config.ChainOption
+	for _, o := range config.ChainCatalog() {
+		if o.ChainID == 8453 {
+			base = o
+		}
+	}
+	cfg := &config.Config{}
+	p := newSettingsPane(New(cfg, nil))
+	if got := p.chainTarget(base); got.URL != base.Endpoints[0].URL {
+		t.Errorf("with no override, target = %q, want the catalog URL", got.URL)
+	}
+	_ = cfg.UpsertEndpoint(rpc.Endpoint{Name: base.Endpoints[0].Name, URL: "https://my-base.example"})
+	if got := p.chainTarget(base); got.URL != "https://my-base.example" {
+		t.Errorf("target = %q, want the user's edited URL", got.URL)
+	}
+}
+
 func TestMonoHyperlink(t *testing.T) {
 	test.NewApp()
 	// Valid URL → a clickable hyperlink in the mono style.

@@ -59,7 +59,7 @@ func (p *settingsPane) buildSecurityBox() fyne.CanvasObject {
 	sleepChk.Checked = p.app.cfg.Security.LockOnSleep
 
 	autoRow := container.NewHBox(widget.NewLabel("Auto-lock unlocked wallets after:"), lockSel)
-	note := widget.NewLabel("Locking only wipes the in-memory key; unlock again with your passphrase when you need to sign.")
+	note := widget.NewLabel("Locking wipes the in-memory key; unlock again to sign.")
 	note.Wrapping = fyne.TextWrapWord
 
 	return container.NewVBox(widget.NewSeparator(), header, indentToText(container.NewVBox(autoRow, sleepChk, note)))

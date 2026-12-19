@@ -94,6 +94,8 @@ Claude SHOULD carefully validate if the transaction request type is possible to 
 
 For complex multi-step transactions, Callisto MUST use the battle-tested DeFiSaver SDK and contracts (e.g. their "recipie creator") to craft the multi-step transaction.
 
+(Scoped exception, 2026-12: a short **fixed-amount** sequence of curated calls — e.g. "borrow X from Aave v3, then transfer X" — is batched with Safe's own `MultiSendCallOnly` instead. No step consumes another's output, so there is nothing for a recipe engine to pipe, and MultiSend is the Safe-native, already-deployed way to make it atomic. The DeFiSaver requirement stands for anything that needs output piping. See `docs/advanced-transactions.md`.)
+
 View that documentation here:
 - DeFiSaver contracts: https://github.com/defisaver/defisaver-v3-contracts
 - DeFiSaver SDK: https://github.com/defisaver/defisaver-sdk

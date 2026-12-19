@@ -55,7 +55,12 @@ ENV_FILE   := GANYMEDE_RPC_TOKEN.env
 OBF_VAR    := github.com/pasiphae00/callisto/internal/buildsecrets.ganymedeObf
 OBF_CMD    := [ -f $(ENV_FILE) ] && ( set -a; . ./$(ENV_FILE); set +a; go run ./cmd/callisto-release obf-token ) || true
 
-.PHONY: all build test vet package-mac package-mac-arm package-mac-intel mac-arch \
+# Legal files shipped inside every release artifact (the GPL requires the license to
+# travel with the binary; BSD/MIT/Apache dependencies require their notices to).
+LEGAL      := LICENSE NOTICE DISCLAIMER.md
+THIRDPARTY := $(DIST)/THIRD-PARTY-LICENSES.txt
+
+.PHONY: all build test vet third-party package-mac package-mac-arm package-mac-intel mac-arch \
         package-linux package-linux-cross checksums sign release gen-release-key \
         tools clean
 
@@ -72,6 +77,11 @@ test:
 
 vet:
 	go vet ./...
+
+# License texts of every module linked into the binary (for the current GOOS/GOARCH).
+third-party:
+	@mkdir -p $(DIST)
+	sh scripts/third-party-licenses.sh > $(THIRDPARTY)
 
 ## --- packaging -------------------------------------------------------------
 
@@ -106,6 +116,9 @@ mac-arch: tools
 	mv $(APP).app $(DIST)/$(APP).app 2>/dev/null || \
 		find . -maxdepth 2 -name '$(APP).app' -not -path './$(DIST)/*' -exec mv {} $(DIST)/$(APP).app \;
 	rm -rf $(DIST)/.build-$(ARCH)
+	@# Ship the license, notice, disclaimer and third-party licenses inside the bundle.
+	GOOS=darwin GOARCH=$(ARCH) CGO_ENABLED=1 sh scripts/third-party-licenses.sh > $(THIRDPARTY)
+	cp $(LEGAL) $(THIRDPARTY) $(DIST)/$(APP).app/Contents/Resources/
 	@# strip any quarantine xattr so a locally built app opens cleanly.
 	-xattr -cr $(DIST)/$(APP).app
 	@# Code-sign the bundle. This must be the last step that touches it, before zipping.
@@ -139,7 +152,10 @@ package-linux: tools
 	mv $(MAIN)/$(APP).tar.xz $(DIST)/ 2>/dev/null || mv $(APP).tar.xz $(DIST)/ 2>/dev/null || true
 	@# Re-emit as tar.gz (stdlib-friendly for the in-app updater): unpack the
 	@# fyne tar.xz and repack, or build the tree directly if already extracted.
+	sh scripts/third-party-licenses.sh > $(THIRDPARTY)
 	cd $(DIST) && tar -xf $(APP).tar.xz && rm -f $(APP).tar.xz && \
+		mkdir -p usr/share/doc/callisto && \
+		cp $(addprefix ../,$(LEGAL)) THIRD-PARTY-LICENSES.txt usr/share/doc/callisto/ && \
 		tar -czf $(APP)-v$(VERSION)-linux-$(GOARCH).tar.gz usr && rm -rf usr
 	@echo "built $(DIST)/$(APP)-v$(VERSION)-linux-$(GOARCH).tar.gz"
 

@@ -9,6 +9,79 @@ changes; `v1.0.0` marks the first stable, documented release.
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-18
+
+**Multi-step Safe transactions** — the Safe Build tab can now prepare a short, fixed
+sequence of calls as **one atomic on-chain transaction**, starting with Aave v3:
+"borrow X of a token and send it to an address". Plus an audit pass: network switching
+is now race-free, a Safe is never touched from the wrong chain, and the UI says less.
+
+### Added
+- **Aave v3 actions in Safe › Build** (Ethereum mainnet): **Borrow**, and **Borrow and
+  send** — `Pool.borrow(asset, amount, variable, 0, safe)` followed by
+  `asset.transfer(recipient, amount)`, batched through `MultiSendCallOnly` so both
+  succeed or neither does. Amounts are fixed up front (no output piping).
+  - The asset is any ERC-20 by contract address (quick picks for common tokens); its
+    symbol and decimals are always read on-chain. The recipient accepts ENS.
+  - **Live pre-flight** before the review: refuses, in words, an asset that isn't an
+    Aave reserve or is frozen/paused/not borrowable, and a Safe with no collateral or
+    no borrowing power; shows borrowing power, current debt, and health factor. The
+    review's simulation remains the check that *this amount* fits.
+  - Refuses a recipient that is the Safe itself, the token, or the Pool.
+  - The Pool address is checked two-way against Aave's PoolAddressesProvider
+    (`internal/actions/integration_test.go`, which also `eth_call`s the built borrow
+    against the live Pool).
+- **Decoded calls in the proposal review** — every proposal now lists what its
+  calldata does (each call of a batch, token amounts in human units, full recipient
+  addresses, owner/threshold changes), independent of its free-text label. This
+  matters most for **imported** proposals, whose label was written by the sender. A
+  delegatecall to anything but the recognized MultiSend, or an unrecognized call to
+  the Safe itself, is flagged in red.
+- Status bar shows an endpoint that has stopped answering as **unreachable — retrying**.
+- **Legal & policy files:** `DISCLAIMER.md` (the no-warranty terms in plain words),
+  `NOTICE` (copyright + third-party material), `SECURITY.md` (how to report a
+  vulnerability). Release artifacts now carry `LICENSE`, `NOTICE`, `DISCLAIMER.md` and a
+  generated `THIRD-PARTY-LICENSES.txt` (`make third-party`); About shows the license and
+  no-warranty line with links.
+
+### Changed
+- **Less text.** Pane help paragraphs are gone or cut to a line (Wallets, Assets,
+  Approvals, Safe, Build, WalletConnect, Settings, Switch chain, RPC endpoints).
+- A Safe names its chain in the picker when it isn't Ethereum, and in Overview.
+- Losing an L2 endpoint no longer pops a dialog and stops updating: the status bar
+  flags it and Callisto keeps retrying, recovering on its own. Mainnet still fails
+  over to Flashbots. At startup an L2 default no longer falls back to mainnet.
+
+### Fixed
+- **Network switching.**
+  - A slow connect (typically the startup auto-connect) could finish *after* a chain
+    you picked and silently replace it. Connects are now latest-wins; the older one is
+    cancelled.
+  - Panes had no signal that the connection changed, so Assets, Send, the Safe pane and
+    Approvals could keep showing — and Send could offer — the previous chain's
+    balances until the next refresh. They now reset on every connection change, and a
+    load that finishes after a switch is discarded.
+  - A transaction reviewed on one chain can no longer be signed and sent after
+    switching to another (Send, revoke); WalletConnect `eth_signTransaction` now checks
+    the requested chain like `eth_sendTransaction` already did.
+  - Approvals kept its live watcher on the old connection after a chain switch.
+- **A Safe was re-read at the same address on whatever chain was connected**, which
+  could overwrite its stored chain ID/owners and hide its proposals. A Safe is now
+  only read, proposed for, or executed on its own chain; elsewhere it says so.
+- **Editing an RPC endpoint dropped its auth reference and chain ID** — renaming the
+  default archive endpoint left it unable to authenticate. Edits now keep hidden
+  fields and list position, and refuse a name already in use.
+- **Switch chain overwrote a built-in endpoint you had edited** with the catalog URL.
+  It now dials (and keeps) your version.
+- Send: a balance change no longer silently clears the selected asset mid-form.
+- Safe execution inclusion tracking used whichever connection was active later rather
+  than the one the transaction was sent on.
+
+### Security
+- Bumped the indirect OpenTelemetry modules to v1.47.0 (GO-2026-6974, reachable through
+  go-ethereum's RPC client; low impact — Callisto exports no traces). `govulncheck`
+  reports no reachable vulnerabilities.
+
 ## [0.16.0] - 2026-08-11
 
 **Transaction simulation before signing** — every pre-sign review now shows what a

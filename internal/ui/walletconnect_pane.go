@@ -73,8 +73,7 @@ func (p *walletConnectPane) build() fyne.CanvasObject {
 	p.sessionsBox = container.NewVBox()
 
 	header := widget.NewLabelWithStyle("WalletConnect", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
-	help := widget.NewLabel("On a web3 application, choose Connect with WalletConnect, then Copy the link and paste it below. Press Connect, then Approve the session.\n\nThe app's requests appear here to review and sign; the active wallet in the Wallets tab is the one used.")
-
+	help := widget.NewLabel("Paste a dApp's WalletConnect link to connect the active wallet. Requests appear here for review.")
 	help.Wrapping = fyne.TextWrapWord
 
 	top := container.NewVBox(
@@ -169,7 +168,7 @@ func (p *walletConnectPane) showProposal(prop walletconnect.Proposal) {
 		grid.Add(widget.NewLabelWithStyle(r[0], fyne.TextAlignLeading, fyne.TextStyle{Bold: true}))
 		grid.Add(monoLabel(r[1]))
 	}
-	note := widget.NewLabel("Approving lets this dApp request signatures and transactions from the exposed account. You review and confirm each one here.")
+	note := widget.NewLabel("The dApp can request signatures and transactions from this account; you confirm each one.")
 	note.Wrapping = fyne.TextWrapWord
 
 	d := dialog.NewCustomConfirm("Session proposal", "Approve", "Reject",
@@ -365,7 +364,7 @@ func (p *walletConnectPane) dispatchSendTx(ctx context.Context, req walletconnec
 		return
 	}
 	if want, okc := parseEIP155(req.ChainID); okc && want != conn.ChainID.Uint64() {
-		p.failRequest(req, fmt.Sprintf("this request is for chain %d, but Callisto is connected to %d — switch RPC", want, conn.ChainID.Uint64()))
+		p.failRequest(req, fmt.Sprintf("this request is for chain %d, but Callisto is connected to %d — switch chain", want, conn.ChainID.Uint64()))
 		return
 	}
 
@@ -460,6 +459,10 @@ func (p *walletConnectPane) dispatchSignTx(ctx context.Context, req walletconnec
 	conn, ok := p.app.rpc.Active()
 	if !ok {
 		p.failRequest(req, "connect an RPC endpoint first")
+		return
+	}
+	if want, okc := parseEIP155(req.ChainID); okc && want != conn.ChainID.Uint64() {
+		p.failRequest(req, fmt.Sprintf("this request is for chain %d, but Callisto is connected to %d — switch chain", want, conn.ChainID.Uint64()))
 		return
 	}
 	send := tx.Send{From: s.Address(), Call: tx.Call{To: *tp.To, Value: tp.Value, Data: tp.Data}}
